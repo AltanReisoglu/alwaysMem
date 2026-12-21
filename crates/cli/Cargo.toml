@@ -1,0 +1,22 @@
+[package]
+name = "alwaysmem"
+description = "Persistent memory for Claude Code and other agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+[dependencies]
+alwaysmem-core = { path = "../core" }
+clap = { version = "4.6", features = ["derive", "env"] }
+rmcp = { version = "3.16", features = ["server", "macros", "transport-io"] }
+schemars = "1.2"
+serde.workspace = true
+serde_json.workspace = true
+tokio = { version = "1.55", features = ["rt", "macros"] }
+
+[dev-dependencies]
+tempfile = "3.27"
+
+[lints]
+workspace = true
