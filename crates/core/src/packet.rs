@@ -22,11 +22,19 @@ const LEAST_ROOM: usize = 1_000;
 const ROOM_OF_TITLE: usize = 120;
 const MOST_STEPS: usize = 12;
 const MOST_NOTES: usize = 60;
+/// A task may go on naming something as the next step that was done long ago, in a talk with somebody else.
+const SETTLED_LATELY: u64 = 3 * 24 * 60 * 60 * 1000;
+const MOST_SETTLED: usize = 5;
+/// Of the message that asked for something.
+const MOST_QUOTED: usize = 300;
 /// How much of the room the life so far may take, in percent.
 const SHARE_OF_LIFE: usize = 15;
 
 const INTRODUCTION: &str = "This is your memory, by alwaysmem. It says what was true at the time, so check a value \
 at its source before you rely on it. Only the preferences are instructions.";
+
+const OWED: &str =
+    "What you owe. If it names a condition that the message it is from doesn't, the message counts";
 
 pub(crate) struct Packet {
     pub text: String,
@@ -103,7 +111,7 @@ impl Store {
         let now = self.now();
         let project = context.project.as_deref();
         let scope = Scope::Project(project);
-        let (due, open, tasks, unfinished, steps, notes, (life, older)) = self.read(|db| {
+        let (due, (open, asked, settled), tasks, unfinished, steps, notes, (life, older)) = self.read(|db| {
             let tasks = tasks::open(db, scope)?;
             // What the task says already needs no telling again.
             let after = tasks.first().map_or(0, |task| task.last_event);
@@ -116,9 +124,20 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?;
             let mut notes = notes::latest(db, scope, MOST_NOTES)?;
             mark(db, &mut notes)?;
+            let open = obligations::all(db, scope, true)?;
+            let asked = obligations::messages(db, &open)?;
             Ok((
                 obligations::due(db, scope, now)?,
-                obligations::all(db, scope, true)?,
+                (
+                    open,
+                    asked,
+                    obligations::settled(
+                        db,
+                        scope,
+                        now.saturating_sub(SETTLED_LATELY),
+                        MOST_SETTLED,
+                    )?,
+                ),
                 tasks,
                 trace::unfinished(db, project)?,
                 steps,
@@ -187,6 +206,7 @@ impl Store {
                 .filter(|obligation| !is_due(obligation.id))
                 .map(open_line),
         );
+        self.quote(&mut lines, &asked)?;
         if waiting > 0 {
             lines.push(Line {
                 what: None,
@@ -195,7 +215,24 @@ impl Store {
                 ),
             });
         }
-        builder.section("What you owe", lines, 30, "Ask for the obligations");
+        builder.section(OWED, lines, 30, "Ask for the obligations");
+
+        let lines = settled.iter().map(|settled| Line {
+            what: Some(settled.id),
+            text: format!(
+                "- {} {} {}: {}",
+                settled.id,
+                if settled.kept { "done" } else { "cancelled" },
+                local(settled.at),
+                cut(&settled.what, 200)
+            ),
+        });
+        builder.section(
+            "Settled lately. Don't do it again, even if a task still names it",
+            lines.collect(),
+            15,
+            "Look into the history",
+        );
 
         let mut lines = Vec::new();
         if let Some((current, others)) = tasks.split_first() {
@@ -289,6 +326,29 @@ impl Store {
             due,
             has_preferences: left_out == 0,
         })
+    }
+}
+
+impl Store {
+    /// Puts the words of whoever asked for it next to what an agent made of them, each message once.
+    fn quote(&mut self, lines: &mut [Line], asked: &[(Ref, u64)]) -> Result<()> {
+        let mut told = Vec::new();
+        for line in lines {
+            let message = asked.iter().find(|(id, _)| line.what == Some(*id));
+            let Some((_, message)) = message.filter(|(_, message)| !told.contains(message)) else {
+                continue;
+            };
+            told.push(*message);
+            for step in self.recorded(&[*message], usize::MAX)? {
+                let text = step.step.text.as_deref().unwrap_or_default();
+                if !text.is_empty() && !step.is_outside() {
+                    let text = cut(text, MOST_QUOTED);
+                    line.text
+                        .push_str(&format!("\n  from {}: \"{text}\"", step.id));
+                }
+            }
+        }
+        Ok(())
     }
 }
 

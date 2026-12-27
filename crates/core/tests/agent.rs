@@ -3,7 +3,7 @@ mod common;
 use std::fs;
 
 use alwaysmem_core::{
-    Answer, Author, Begin, Closed, Context, End, Error, Item, JobState, Moment, NewNote,
+    Answer, Author, Begin, Closed, Context, End, Error, Item, JobState, Listener, Moment, NewNote,
     NewObligation, NoteKind, Ref, Schedule, Scope, Status, TaskChange,
 };
 use common::*;
@@ -544,12 +544,95 @@ fn promises_stay_until_they_are_kept() {
     it.store
         .close_obligation(id, Author::Agent, End::Kept, None)
         .unwrap();
+    let packet = it.wake();
+    assert!(!packet.contains("DUE since"), "{packet}");
+    assert!(packet.contains("Raporu yolla"));
+    it.pass(80 * HOUR);
     assert!(!it.wake().contains("Raporu yolla"));
     assert!(
         it.store
             .close_obligation(id, Author::Agent, End::Kept, None)
             .is_err()
     );
+}
+
+/// This is how a real agent wrote the same thing to Mert twice: it kept the promise while it talked with him, and the
+/// task from the talk with Ayşe still named it as the next step.
+#[test]
+fn says_what_was_settled_in_a_talk_with_somebody_else() {
+    let mut it = Fixture::new();
+    let mut settle = |what: &str, share: bool, how: End| {
+        let talk = Context {
+            person: Some("Ayşe".to_owned()),
+            ..project()
+        };
+        let new = json!({"kind": "promise", "what": what, "share": share});
+        let new = serde_json::from_value(new).unwrap();
+        let id = it.store.add_obligation(&talk, Author::Agent, new).unwrap();
+        let note = Some("Mert üzgündü".to_owned());
+        it.store
+            .close_obligation(id, Author::Agent, how, note)
+            .unwrap();
+        id
+    };
+    let told = settle("Mert'e yaz: yarın dükkânı Ayşe açacak", true, End::Kept);
+    let off = settle("Mert'e yaz: toplantı salı günü", true, End::Cancelled);
+    let secret = settle("Ayşe'ye hediyeyi sor", false, End::Kept);
+
+    let mut wake = |person: &str| {
+        it.store
+            .set_listener(Listener::Person(Some(person.to_owned())));
+        it.moment(Moment::Wake, json!({"person": person})).context
+    };
+    let packet = wake("Ayşe");
+    assert!(packet.contains(&format!("{told} done ")), "{packet}");
+    assert!(packet.contains(&format!("{off} cancelled ")), "{packet}");
+    assert!(packet.contains(&format!("{secret} done ")), "{packet}");
+    assert!(!packet.contains("üzgündü"), "{packet}");
+    let packet = wake("Mert");
+    assert!(packet.contains("yarın dükkânı Ayşe açacak"), "{packet}");
+    assert!(!packet.contains("hediyeyi"), "{packet}");
+}
+
+/// A real agent added "only if the number comes from Ayşe" to what she had asked for, and then never sent the report.
+#[test]
+fn keeps_the_words_of_whoever_asked_next_to_what_an_agent_made_of_them() {
+    let mut it = Fixture::new();
+    let asked = "Her gün 18:00'de raporu yayınla, içinde ciro olsun.";
+    it.moment(Moment::Message, json!({"text": asked, "person": "Ayşe"}));
+    let talk = Context {
+        person: Some("Ayşe".to_owned()),
+        ..project()
+    };
+    for (what, share) in [
+        ("Raporu yayınla, yalnızca ciro Ayşe'den gelirse", true),
+        ("Ayşe'ye raporu sor", false),
+    ] {
+        let new = json!({"kind": "promise", "what": what, "share": share});
+        let new = serde_json::from_value(new).unwrap();
+        it.store.add_obligation(&talk, Author::Agent, new).unwrap();
+    }
+    it.moment(
+        Moment::Message,
+        json!({"text": "Kargo geldi mi?", "person": "Mert"}),
+    );
+    let mut wake = |person: &str| {
+        it.store
+            .set_listener(Listener::Person(Some(person.to_owned())));
+        it.moment(Moment::Wake, json!({"person": person})).context
+    };
+    let packet = wake("Ayşe");
+    let quote = format!("yalnızca ciro Ayşe'den gelirse\n  from k-1: \"{asked}\"");
+    assert!(packet.contains(&quote), "{packet}");
+    assert_eq!(packet.matches("from k-1").count(), 1, "{packet}");
+    // Mert hears what is owed, but not what Ayşe said.
+    let packet = wake("Mert");
+    assert!(
+        packet.contains("yalnızca ciro Ayşe'den gelirse"),
+        "{packet}"
+    );
+    assert!(!packet.contains("içinde ciro olsun"), "{packet}");
+    assert!(!packet.contains("from k-"), "{packet}");
 }
 
 #[test]

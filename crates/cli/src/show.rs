@@ -1,8 +1,8 @@
 //! How things look at a terminal and to a model.
 
 use alwaysmem_core::{
-    Count, Due, Effect, Found, Line, Looked, Note, Obligation, Opened, Rule, STEPS_AFTER,
-    StoredTask, clock, describe_task,
+    Count, Due, ELSEWHERE, Effect, Found, Line, Looked, Note, Obligation, Opened, Rule,
+    STEPS_AFTER, StoredTask, clock, describe_task,
 };
 use serde_json::Value;
 
@@ -38,6 +38,9 @@ pub fn notes(notes: &[Note]) -> String {
         }
         if note.outside {
             text.push_str("\nfrom outside: the user hasn't confirmed it");
+        }
+        if note.elsewhere {
+            text.push_str(&format!("\n{ELSEWHERE}"));
         }
         for problem in &note.reports {
             text.push_str(&format!("\nreported as wrong: {problem}"));

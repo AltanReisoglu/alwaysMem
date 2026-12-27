@@ -15,7 +15,7 @@ use crate::log::Position;
 use crate::{life, notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 12;
+const SCHEMA_VERSION: i64 = 13;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -72,7 +72,8 @@ CREATE TABLE task (
 );
 CREATE TABLE obligation (
     id INTEGER PRIMARY KEY, project TEXT, open INTEGER NOT NULL, private INTEGER NOT NULL,
-    created_at INTEGER NOT NULL, missed_until INTEGER NOT NULL, matches TEXT, obligation TEXT NOT NULL, person TEXT
+    created_at INTEGER NOT NULL, missed_until INTEGER NOT NULL, matches TEXT, obligation TEXT NOT NULL, person TEXT,
+    closed_at INTEGER, kept INTEGER, asked INTEGER
 );
 CREATE TABLE job (
     project TEXT, key TEXT, state TEXT NOT NULL, at INTEGER NOT NULL, event INTEGER NOT NULL,

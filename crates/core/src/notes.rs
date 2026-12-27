@@ -124,6 +124,9 @@ pub struct Note {
     /// How a file that it rests on has changed since. This is found out each time that the note is told.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub look_again: Option<String>,
+    /// It is for everybody, but the talk that it is from isn't for whoever is listening. Found out each time too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub elsewhere: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
     /// Only somebody else says so, such as a web page or a mail, and the user hasn't confirmed it.
@@ -602,6 +605,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 replaces,
                 reports: Vec::new(),
                 look_again: None,
+                elsewhere: false,
                 private: event.private,
                 outside: new.outside,
                 belongs_to: body.context.person.clone().filter(|_| !new.share),

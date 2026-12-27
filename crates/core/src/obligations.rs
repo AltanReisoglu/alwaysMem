@@ -26,6 +26,8 @@ const LEAST_PATTERN: usize = 8;
 /// Before that, a job without a result may just be running still.
 const PATIENCE: u64 = 10 * 60 * 1000;
 const MOST_DAYS_BACK: usize = 4000;
+/// How far back to look for the message that asked for something.
+const MOST_STEPS_AGO: u64 = 1000;
 /// So many characters of what is owed are told where a step looks like it.
 const MOST_TOLD: usize = 120;
 
@@ -96,6 +98,7 @@ pub struct Schedule {
 #[serde(deny_unknown_fields)]
 pub struct NewObligation {
     pub kind: ObligationKind,
+    /// What was asked for or agreed to, without conditions that nobody named.
     pub what: String,
     /// Who it was promised to, or who asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -148,6 +151,13 @@ pub struct Obligation {
     pub belongs_to: Option<String>,
     #[serde(flatten)]
     pub what: NewObligation,
+}
+
+pub(crate) struct Settled {
+    pub id: Ref,
+    pub at: u64,
+    pub kept: bool,
+    pub what: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -843,6 +853,32 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Obligation> {
     })
 }
 
+/// What was closed after `since`, the latest first: when, whether it was kept, and what it was.
+///
+/// Not the note with it. That may come from a talk with somebody else.
+pub(crate) fn settled(
+    db: &Connection,
+    scope: Scope,
+    since: u64,
+    most: usize,
+) -> Result<Vec<Settled>> {
+    let (everywhere, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT id, closed_at, kept, obligation ->> 'what' FROM heard_obligation
+         WHERE NOT open AND closed_at > ?1 AND (?2 OR project IS NULL OR project IS ?3)
+         ORDER BY closed_at DESC, id DESC LIMIT ?4",
+    )?;
+    let rows = statement.query_map(params![since, everywhere, project, most], |row| {
+        Ok(Settled {
+            id: Ref::Obligation(row.get(0)?),
+            at: row.get(1)?,
+            kept: row.get(2)?,
+            what: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// What is due at `now`, and every job that nobody knows the end of.
 pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
     let mut found = Vec::new();
@@ -947,6 +983,33 @@ pub(crate) fn told_missed(writer: &mut Writer, context: &Context, due: &[Due]) -
     Ok(())
 }
 
+/// The latest message before it in the same talk, which is what the agent was working on.
+fn asked(db: &Connection, before: u64, context: &Context) -> Result<Option<u64>> {
+    let mut statement = db.prepare_cached(
+        "SELECT id FROM event WHERE kind = 'message' AND id BETWEEN ?1 AND ?2 AND project IS ?3 AND person IS ?4
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    let earliest = before.saturating_sub(MOST_STEPS_AGO);
+    let message = params![earliest, before, context.project, context.person];
+    Ok(statement.query_row(message, |row| row.get(0)).optional()?)
+}
+
+/// The messages that asked for these, if whoever is listening may hear them.
+pub(crate) fn messages(db: &Connection, obligations: &[Obligation]) -> Result<Vec<(Ref, u64)>> {
+    let mut statement = db.prepare_cached(
+        "SELECT asked FROM obligation JOIN heard_event ON heard_event.id = asked WHERE obligation.id = ?1",
+    )?;
+    let mut found = Vec::new();
+    for obligation in obligations {
+        let Ref::Obligation(id) = obligation.id else {
+            continue;
+        };
+        let message = statement.query_row([id], |row| row.get(0)).optional()?;
+        found.extend(message.map(|message| (obligation.id, message)));
+    }
+    Ok(found)
+}
+
 pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()> {
     let data = body.data.clone();
     let bad = || view::damaged(db, &format!("the text of k-{}", event.id));
@@ -963,7 +1026,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     )?;
                 }
                 db.prepare_cached(
-                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7)",
+                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7, NULL, NULL, ?8)",
                 )?
                 .execute(params![
                     id,
@@ -973,14 +1036,16 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     new.matches,
                     serde_json::to_string(&new).expect("an obligation is strings"),
                     body.context.person.as_ref().filter(|_| !new.share),
+                    asked(db, event.id, &body.context)?,
                 ])?;
             }
             Ok(Change::Close { how, .. }) => {
                 // What was cancelled stops nothing any more. What was done still does.
                 db.prepare_cached(
-                    "UPDATE obligation SET open = 0, matches = CASE WHEN ?2 THEN NULL ELSE matches END WHERE id = ?1",
+                    "UPDATE obligation SET open = 0, matches = CASE WHEN ?2 THEN matches END, kept = ?2, closed_at = ?3
+                     WHERE id = ?1",
                 )?
-                .execute(params![id, how == End::Cancelled])?;
+                .execute(params![id, how == End::Kept, event.at])?;
             }
             Err(_) => return bad(),
         },
