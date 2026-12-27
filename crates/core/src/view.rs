@@ -15,7 +15,10 @@ use crate::log::Position;
 use crate::{notes, obligations, tasks, trace};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 1;
+const SCHEMA_VERSION: i64 = 2;
+
+/// Every process reads this much before anything else, so it is a trade between that and tidying up often.
+const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
 
 const SCHEMA: &str = "
 CREATE TABLE meta (key TEXT PRIMARY KEY, value) WITHOUT ROWID;
@@ -27,6 +30,7 @@ CREATE TABLE event (
 );
 CREATE INDEX event_subject ON event (subject) WHERE subject IS NOT NULL;
 CREATE INDEX event_project ON event (project, id);
+CREATE INDEX event_kind ON event (kind, id);
 CREATE TABLE link (origin TEXT, kind TEXT, target TEXT, PRIMARY KEY (origin, kind, target)) WITHOUT ROWID;
 CREATE INDEX link_target ON link (target);
 CREATE VIRTUAL TABLE trace USING fts5(text);
@@ -104,8 +108,11 @@ impl View {
         let db = Connection::open(path)?;
         // The log is what has to survive a power cut. In WAL mode this keeps the view whole, if a bit behind.
         db.pragma_update(None, "synchronous", "NORMAL")?;
-        // Every hook is a process of its own, and shouldn't tidy up each time that it ends.
+        // Every hook is a process of its own, and shouldn't tidy up each time that it ends. Nor can SQLite do it
+        // on its own now and then: what it knows about the WAL is lost with the process, so that would never
+        // get shorter. `tidy` does it.
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
+        db.pragma_update(None, "wal_autocheckpoint", 0)?;
         db.set_prepared_statement_cache_capacity(64);
         Ok(View {
             path: path.to_owned(),
@@ -122,6 +129,17 @@ impl View {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// Empties the WAL once it is long. The caller holds the lock, so nobody is reading it.
+    pub fn tidy(&self) -> Result<()> {
+        let mut wal = self.path.clone().into_os_string();
+        wal.push("-wal");
+        if fs::metadata(PathBuf::from(wal)).is_ok_and(|wal| wal.len() > MOST_BYTES_OF_WAL) {
+            self.db
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()))?;
+        }
+        Ok(())
     }
 
     pub fn is_current(&self) -> bool {

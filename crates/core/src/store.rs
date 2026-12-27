@@ -22,6 +22,10 @@ pub const MEMORY_VERSION: &str = "s-1";
 /// A text longer than this loses its middle.
 const MOST_BYTES_OF_TEXT: usize = 64 * 1024;
 
+/// How many events go into the view before that is saved. An agent may kill a hook that takes long, and the next
+/// one has to get further than that.
+const EVENTS_AT_ONCE: usize = if cfg!(test) { 3 } else { 5_000 };
+
 pub struct Store {
     pub(crate) directory: PathBuf,
     pub(crate) contents: Contents,
@@ -113,7 +117,8 @@ impl Store {
             Err(error) if error.is_broken_view() => return self.rebuild(),
             other => other?,
         };
-        if known.is_some() && (known != name || !self.log.reaches(position)) {
+        // A view that knows no log yet has to hear first what was erased from this one.
+        if known != name || !self.log.reaches(position) {
             return self.rebuild();
         }
         let Some(name) = name else { return Ok(()) };
@@ -170,6 +175,7 @@ impl Store {
         let mut end = from;
         let mut last = view::last_event(&transaction)?;
         let mut erasing = false;
+        let mut unsaved = 0;
         let erased = view::erased(&transaction)?;
         self.log.read(from, |line, after| {
             if erasing {
@@ -186,7 +192,9 @@ impl Store {
             match line {
                 Line::Header => {}
                 Line::Event(event) if event.id > last => {
-                    if event.kind == Kind::Erase && !rebuilding {
+                    let is_done =
+                        |what: &Ref| matches!(what, Ref::Event(id) if erased.contains(id));
+                    if event.kind == Kind::Erase && !event.erased.iter().all(is_done) {
                         erasing = true;
                         return Ok(());
                     }
@@ -199,6 +207,14 @@ impl Store {
                 }
                 _ => view::damaged(&transaction, &place())?,
             }
+            unsaved += 1;
+            if unsaved == EVENTS_AT_ONCE {
+                unsaved = 0;
+                view::set_progress(&transaction, name, after)?;
+                transaction.execute_batch("COMMIT")?;
+                self.view.tidy()?;
+                transaction.execute_batch("BEGIN")?;
+            }
             Ok(())
         })?;
         if erasing {
@@ -207,6 +223,7 @@ impl Store {
         if end != from || rebuilding {
             view::set_progress(&transaction, name, end)?;
             transaction.commit()?;
+            self.view.tidy()?;
         }
         Ok(true)
     }
@@ -323,5 +340,73 @@ fn shorten(value: &mut serde_json::Value) {
         serde_json::Value::Array(values) => values.iter_mut().for_each(shorten),
         serde_json::Value::Object(fields) => fields.values_mut().for_each(shorten),
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::event::{Author, Context};
+    use crate::notes::{NewNote, Scope};
+
+    #[test]
+    fn building_the_view_goes_on_where_it_was_stopped() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        let add = |store: &mut Store, text: String| {
+            let note = NewNote {
+                text,
+                ..NewNote::default()
+            };
+            store.add(&Context::default(), Author::Agent, note).unwrap();
+        };
+        add(&mut store, "gizli".into());
+        for number in 0..10 {
+            add(&mut store, format!("bilgi {number}"));
+        }
+        let request = crate::EraseRequest {
+            matching: Some("gizli".into()),
+            ..crate::EraseRequest::default()
+        };
+        let plan = store.plan_erase(&request).unwrap();
+        store.erase(&plan).unwrap();
+        add(&mut store, "sonuncu".into());
+        let content: String = store
+            .read(|db| {
+                Ok(
+                    db.query_row("SELECT content FROM event WHERE id = 11", [], |row| {
+                        row.get(0)
+                    })?,
+                )
+            })
+            .unwrap();
+        let before = store.recent(Scope::Everything, 50).unwrap();
+        drop(store);
+
+        // Something gets in the way of the eleventh event.
+        std::fs::remove_file(folder.path().join("view.sqlite")).unwrap();
+        let text = folder.path().join("content").join(content);
+        let aside = folder.path().join("aside");
+        std::fs::rename(&text, &aside).unwrap();
+        std::fs::create_dir(&text).unwrap();
+        assert!(Store::open(folder.path()).is_err());
+        let view = View::open(folder.path().join("view.sqlite")).unwrap();
+        // The header of the log counts too.
+        assert_eq!(view::last_event(&view.db).unwrap(), 8);
+        view.db
+            .execute("INSERT INTO damaged VALUES ('kept')", [])
+            .unwrap();
+        drop(view);
+
+        std::fs::remove_dir(&text).unwrap();
+        std::fs::rename(&aside, &text).unwrap();
+        let mut store = Store::open(folder.path()).unwrap();
+        assert_eq!(store.damaged().unwrap(), ["kept"], "it started over");
+        let after = store.recent(Scope::Everything, 50).unwrap();
+        assert_eq!(after.len(), 11);
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(before).unwrap()
+        );
     }
 }

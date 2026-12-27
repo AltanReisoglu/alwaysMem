@@ -286,8 +286,12 @@ impl Draft {
     }
 
     pub fn links(mut self, link: LinkKind, to: impl IntoIterator<Item = Ref>) -> Draft {
-        self.links
-            .extend(to.into_iter().map(|to| Link { link, to }));
+        for to in to {
+            let new = Link { link, to };
+            if !self.links.contains(&new) {
+                self.links.push(new);
+            }
+        }
         self
     }
 }

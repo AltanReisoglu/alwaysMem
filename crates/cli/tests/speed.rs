@@ -103,6 +103,13 @@ fn with_a_hundred_thousand_steps() {
             .success()
     );
 
+    // The first ones carry the cost of the copy.
+    for _ in 0..20 {
+        hook(
+            &folder,
+            &json!({"hook_event_name": "PreToolUse", "tool_name": "Bash"}),
+        );
+    }
     let mut slowest = Duration::ZERO;
     for (name, more) in [
         ("SessionStart", json!({"source": "startup"})),

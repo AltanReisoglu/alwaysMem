@@ -157,6 +157,22 @@ fn a_correction_keeps_what_it_replaces() {
     assert!(matches!(store.note(old), Err(Error::NotFound(_))));
 }
 
+/// Each hook of an agent is a process of its own, and there are hundreds of them a day.
+#[test]
+fn many_short_processes_do_not_slow_down_the_next() {
+    let mut memory = Fixture::new();
+    let mut longest = 0;
+    for number in 0..300 {
+        memory
+            .store
+            .add(&project(), Author::Agent, note(&format!("bilgi {number}")))
+            .unwrap();
+        memory.reopen();
+        longest = longest.max(fs::metadata(memory.path("view.sqlite-wal")).unwrap().len());
+    }
+    assert!(longest < 3 * 1024 * 1024, "{longest}");
+}
+
 fn copy(from: &Path, to: &Path) {
     fs::create_dir_all(to).unwrap();
     for entry in fs::read_dir(from).unwrap() {
@@ -185,7 +201,7 @@ fn survives_a_crash_at_any_byte() {
         let copied = tempdir().unwrap();
         copy(source, copied.path());
         fs::write(copied.path().join(LOG), &log[..cut]).unwrap();
-        if cut % 2 == 0 {
+        if cut.is_multiple_of(2) {
             fs::remove_file(copied.path().join("view.sqlite")).unwrap();
         }
         let whole = log[..cut]
