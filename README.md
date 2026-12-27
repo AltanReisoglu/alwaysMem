@@ -1,61 +1,134 @@
 # alwaysMem
 
-Claude Code ve diğer yapay zekâ ajanları için kalıcı bellek. Bir oturumda öğrenilen tercih, karar ve bilgiler sonraki oturumlarda da bulunur. Rust ile yazıldı, tamamen bilgisayarınızda çalışır ve internete bağlanmaz.
+Sürekli açık kalan yapay zekâ ajanları için kalıcı bellek. **Her ajana takılır:** Claude Code'a da, kendi yazdığınız 50 satırlık ajana da.
 
-İlk sürümdür. Linux'ta denendi.
+Ajan çökse, yeniden başlasa veya bağlamı özetlense bile nerede kaldığını, kime ne söz verdiğini ve hangi işi zaten yaptığını bilir. Rust ile yazıldı, tamamen bilgisayarınızda çalışır, internete bağlanmaz ve model çağırmaz.
+
+Geliştirme aşamasındadır, yalnızca Linux'ta denendi.
 
 ## Kurulum
 
-[Rust](https://rustup.rs) 1.89 veya üstü gerekir.
+[Rust](https://rustup.rs) 1.89 veya üstü ve bir C derleyicisi gerekir.
 
 ```sh
 cargo install --locked --path crates/cli
+```
+
+## Kendi ajanınıza takın
+
+Her ajanın hayatında aynı beş an vardır. O anlarda `alwaysmem agent <an>` çağırırsınız: bir JSON girer, bir JSON çıkar. Kütüphane, sunucu veya hesap gerekmez.
+
+| An | Ne zaman | Ne gönderirsiniz | Ne alırsınız |
+|---|---|---|---|
+| `wake` | Ajan açılınca veya bağlamı kesilince | hiçbir şey | `context`: kaldığı yer, yükümlülükler, notlar |
+| `message` | Kullanıcı yazınca | `text` | `context`: ilgili notlar |
+| `before` | Araç çalışmadan önce | `tool`, `input`, varsa `key` | `allow`: çalışsın mı, `reason`: neden olmasın |
+| `after` | Araç bitince | `tool`, `input`, `output`, `ok` | Kaydın numarası |
+| `end` | Ajan cevabını verince | `text` | Kaydın numarası |
+
+```sh
+$ echo '{"text": "veritabanının portu neydi?"}' | alwaysmem agent message
+{"allow":true,"context":"Notes from memory … [n-1] 2026-12-27 Test veritabanı 5433 portunda","event":"k-7"}
+```
+
+- Yalnızca `wake` ve `after` çağıran ajan da çalışır. Eklediğiniz her an yeni bir yetenek açar.
+- `context` boş değilse modele verin. `allow` false ise aracı çalıştırmayın, `reason` metnini modele verin.
+- Bellek bozulursa cevapta `error` gelir ve ajan devam eder. Tek istisna `key` taşıyan iştir: daha önce yapılıp yapılmadığı bilinemediği için durdurulur.
+- `project`, `session` ve `agent` alanları isteğe bağlıdır. Aynı anda birden çok oturum veya ajan çalışıyorsa verin.
+
+Modelin belleği kendisinin de kullanması için `alwaysmem tools` komutu araçları model API'lerinin istediği biçimde listeler, `alwaysmem tool <ad> '<json>'` da çalıştırır.
+
+**Python için hazır dosya:** [alwaysmem.py](examples/python/alwaysmem.py) dosyasını ajanınızın yanına kopyalayın. [agent.py](examples/python/agent.py) ise OpenAI sohbet API'sini konuşan her sunucuyla çalışan, terminal kullanan eksiksiz bir ajandır.
+
+### Claude Code
+
+```sh
 claude mcp add --scope user alwaysmem -- ~/.cargo/bin/alwaysmem serve
 ```
 
-İkinci komut, alwaysMem'i bütün projelerinizde Claude Code'a tanıtır. Claude artık anı kaydedebilir ve arayabilir, ama aramayı her zaman akıl etmez. Anıları kendiliğinden görmesi için `~/.claude/settings.json` dosyasına şu hook'ları da ekleyin:
+Bu, Claude'a bellek araçlarını verir. Kaldığı yeri kendiliğinden bilmesi ve adımlarının kaydedilmesi için `~/.claude/settings.json` dosyasına hook'ları da ekleyin:
 
 ```json
 {
   "hooks": {
-    "SessionStart": [
-      {
-        "matcher": "startup|clear|compact",
-        "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }]
-      }
-    ],
-    "UserPromptSubmit": [
-      { "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }
-    ]
+    "SessionStart": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 10 }] }],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
+    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
+    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
+    "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
+    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
+    "Stop": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }]
   }
 }
 ```
 
-Böylece oturum başında son 10 anı, her mesajda da o mesajla ortak kelimesi olan en fazla 5 anı Claude'a verilir. MCP destekleyen başka bir ajanda da `alwaysmem serve` komutunu stdio sunucusu olarak ekleyin.
+### MCP bilen diğer ajanlar
+
+`alwaysmem serve` komutunu stdio sunucusu olarak ekleyin. Kod yazmanız gerekmez, ama ajan adımlarını göndermediği için ham kayıt tutulmaz: notlar, görevler ve yükümlülükler çalışır.
+
+## Bir iş iki kez yapılmasın
+
+E-posta göndermek veya PR açmak gibi işlere bir anahtar verin. Anahtar, iş başlamadan önce diske yazılır:
+
+```sh
+alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
+```
+
+- İş bittiyse komut bir daha çalışmaz.
+- Ajan iş ortasında öldüyse sonuç **belirsiz** olur. alwaysMem tahmin etmez, önce gerçekten olup olmadığına bakılmasını ister. Sonra `alwaysmem job rapor/2026-12 done` veya `not-done` denir.
+- Koruma, anahtarı bildirilmiş işler içindir. Ajanın haber vermeden yaptığı işi durduramaz.
+
+## Vakti gelen işler
+
+Ajan söz verdiğinde veya takvimli bir iş aldığında bunu `owe` aracıyla yazar. alwaysMem ajanı kendisi uyandırmaz, ama vakti gelen iş var mı diye model çalıştırmadan söyler. Bunu cron'a koyabilirsiniz:
+
+```sh
+alwaysmem due && ajanimi-baslat
+```
 
 ## Terminalden kullanım
 
 ```sh
 alwaysmem add "Test veritabanı 5433 portunda" --tag postgres
-alwaysmem add "Kısa cevapları tercih ediyorum" --global
+alwaysmem add "SQLite kullanıyoruz" --kind decision --reason "tek dosya"
 alwaysmem search "veritabanı portu"
-alwaysmem list
-alwaysmem update m1 "Test veritabanı 5434 portunda"
-alwaysmem forget m1
-alwaysmem compact
+alwaysmem update n-1 "Test veritabanı 5434 portunda"
+alwaysmem forget n-2
+alwaysmem history "cargo test"     # ajanın ham adımları
+alwaysmem tasks                    # açık görevler
+alwaysmem due --all                # yükümlülükler
+alwaysmem links n-3                # neye dayanıyor
+alwaysmem status
 ```
 
-Bir anı, bulunduğunuz Git deposuna aittir; `--global` ile kaydedilenler her projede görünür. Bütün projelerde aramak için `--all` ekleyin.
+Bir not, bulunduğunuz Git deposuna aittir; `--global` ile kaydedilenler her projede görünür.
 
-## Nasıl çalışır
+## Dosyalar
 
-- **Kayıt:** Anılar `~/.local/share/alwaysmem/memories.jsonl` dosyasında, her satırda bir JSON kaydı olarak durur. Yeri `ALWAYSMEM_DIR` ile değişir. Her değişiklik dosyanın sonuna eklenir ve "kaydedildi" denmeden önce diske yazdırılır.
-- **Arama:** Anahtar kelimeyle çalışır (BM25). Türkçe harf ve ekleri tanır: `kitap`, `kitabı` ve `KİTAPLARIM` birbirini bulur. Anlamca yakın ama kelimesi farklı anıları bulmaz; bunun için anıya etiket ekleyin.
-- **Birden çok oturum:** Aynı anda açık oturumlar aynı dosyayı güvenle kullanır ve birbirinin kayıtlarını görür.
+Hepsi `~/.local/share/alwaysmem` klasöründedir. Yeri `ALWAYSMEM_DIR` ile değişir.
 
-## Gizlilik
+| Yol | Ne |
+|---|---|
+| `events/`, `content/` | Asıl kayıt. Yedeklenecek olan budur |
+| `view.sqlite` | Arama ve bağlar için görünüm. Silinirse kayıttan yeniden kurulur |
+| `gorunum/<proje>/` | Sizin okumanız için üretilen Markdown. Buradan düzeltilmez |
+| `preferences.md` | Kurallarınız. Yalnızca siz yazarsınız, her uyanışta kelimesi kelimesine ajana gider |
 
-Dosyayı yalnızca sizin kullanıcınız okuyabilir, ama şifreli değildir; parola veya anahtar kaydetmeyin. `forget` bir anıyı gizler, metni ise `alwaysmem compact` çalıştırılana kadar dosyada kalır. Ajanın okuduğu anılar, kullandığınız modele gider.
+Arama anahtar kelimeyle çalışır (BM25) ve Türkçe ekleri tanır: `kitap`, `kitabı` ve `KİTAPLARIM` birbirini bulur. Anlamca yakın ama kelimesi farklı notları bulmaz; bunun için etiket ekleyin.
+
+## Gizlilik ve silme
+
+- Dosyaları yalnızca sizin kullanıcınız okuyabilir, ama şifreli değildirler. Ajana verilen her metin, kullandığınız modele gider.
+- Hook'lar açıkken ajanın mesajları, komutları ve çıktıları kaydedilir. Bilinen biçimdeki parola, anahtar ve token'lar diske yazılmadan çıkarılır. Her sırrı yakalayacağı garanti değildir.
+- `forget` bir notu gizler. Metni gerçekten yok eden `erase` komutudur. Önce neyi sileceğini gösterir, sonra kopyalarını da siler:
+
+```sh
+alwaysmem erase n-4
+alwaysmem erase --matching "555 0142"
+alwaysmem erase --forgotten
+```
+
+`erase` yalnızca alwaysMem klasörünü temizler. Ajanın kendi konuşma dosyalarına, yedeklere ve modele daha önce gönderilmiş metne ulaşamaz.
 
 ## Geliştirme
 
@@ -64,4 +137,6 @@ cargo test --workspace
 cargo clippy --workspace --all-targets
 ```
 
-`crates/core` kayıt dosyasını ve aramayı, `crates/cli` komut satırını ve MCP sunucusunu içerir. Bellek konusundaki kaynak listesi [memories.md](memories.md) dosyasında.
+Testler diske çok yazar. Linux'ta `TMPDIR=/dev/shm` ile belirgin biçimde hızlanır.
+
+[thirty_days.rs](crates/cli/tests/thirty_days.rs), hızlı saatle 30 gün yaşayan ve rastgele öldürülen bir ajandır: hiçbir iş iki kez yapılmamalı, hiçbir söz düşmemelidir. `crates/core` belleğin kendisini, `crates/cli` komutları, MCP sunucusunu ve Claude Code çeviricisini içerir. Bellek konusundaki kaynak listesi [memories.md](memories.md) dosyasında.
