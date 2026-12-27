@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::Result;
 use crate::event::{Body, Envelope, Kind};
 use crate::log::Position;
-use crate::{notes, obligations, people, tasks, trace};
+use crate::{notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 7;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -75,6 +75,11 @@ CREATE TABLE job (
     project TEXT, key TEXT, state TEXT NOT NULL, at INTEGER NOT NULL, event INTEGER NOT NULL,
     what TEXT, step INTEGER, person TEXT, PRIMARY KEY (project, key)
 ) WITHOUT ROWID;
+CREATE TABLE look (
+    began INTEGER PRIMARY KEY, at INTEGER NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL, spent INTEGER NOT NULL,
+    model TEXT, answer INTEGER, failed TEXT
+);
+CREATE INDEX look_at ON look (at);
 ";
 
 pub(crate) struct View {
@@ -267,6 +272,9 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
             set_meta(db, key, number)?;
         }
     }
+    if let Some(look) = &event.look {
+        watch::apply(db, event, look, body)?;
+    }
     let Some(body) = body else { return Ok(()) };
     match event.kind {
         Kind::Wake | Kind::Message | Kind::Before | Kind::After | Kind::End => {
@@ -276,7 +284,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
         Kind::Task => tasks::apply(db, event, body),
         Kind::Obligation | Kind::Job | Kind::Missed => obligations::apply(db, event, body),
         Kind::Preferences => set_meta(db, "preferences", body.data["hash"].as_str()),
-        Kind::Suggestion | Kind::Erase | Kind::Import => Ok(()),
+        Kind::Suggestion | Kind::Look | Kind::Erase | Kind::Import => Ok(()),
     }
 }
 

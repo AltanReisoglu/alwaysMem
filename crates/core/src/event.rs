@@ -14,6 +14,7 @@ use crate::preferences::fnv;
 use crate::redact;
 use crate::reflex::Hint;
 use crate::store::shorten;
+use crate::watch::Look;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +43,8 @@ pub enum Kind {
     Preferences,
     /// The agent would like a change to the preferences.
     Suggestion,
+    /// The second agent read what the first one did.
+    Look,
     Erase,
     Import,
 }
@@ -71,6 +74,7 @@ impl Kind {
             Kind::Missed => "missed",
             Kind::Preferences => "preferences",
             Kind::Suggestion => "suggestion",
+            Kind::Look => "look",
             Kind::Erase => "erase",
             Kind::Import => "import",
         }
@@ -85,6 +89,8 @@ pub enum Author {
     Agent,
     /// The output of a tool.
     Tool,
+    /// The second agent, which reads along.
+    Watcher,
     /// alwaysMem itself.
     Code,
 }
@@ -95,6 +101,7 @@ impl Author {
             Author::User => "user",
             Author::Agent => "agent",
             Author::Tool => "tool",
+            Author::Watcher => "watcher",
             Author::Code => "code",
         }
     }
@@ -205,6 +212,8 @@ pub struct Envelope {
     /// Why the agent was told something that it didn't ask for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hint: Option<Hint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<Look>,
     /// The version of the memory that the agent worked with, `s-1` and up. Only the gate will raise it.
     pub version: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -272,6 +281,7 @@ pub(crate) struct Draft {
     pub held: Vec<Ref>,
     pub erased: Vec<Ref>,
     pub hint: Option<Hint>,
+    pub look: Option<Look>,
     pub private: bool,
     pub body: Option<Body>,
     /// Whether a secret was taken out of the text, once somebody has looked.
@@ -290,6 +300,7 @@ impl Draft {
             held: Vec::new(),
             erased: Vec::new(),
             hint: None,
+            look: None,
             private: false,
             body: None,
             redacted: None,

@@ -761,3 +761,42 @@ fn python(folder: &str, test: &str) {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn asks_a_model_within_the_limit() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let go = |arguments: &[&str]| run(data.path(), project.path(), arguments);
+    assert!(go(&["watch", "status"]).unwrap().contains("is off"));
+    let on = go(&["watch", "on", "--daily", "0.5"]).unwrap();
+    assert!(on.contains("at most $0.5 a day"), "{on}");
+    assert!(go(&["watch", "on", "--daily", "-1"]).is_err());
+
+    // Something that answers like Claude Code, and something that doesn't.
+    let file = data.path().join("watcher.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let answer = r#"{"is_error": false, "total_cost_usd": 0.3, "structured_output": {"sum": 42}}"#;
+    settings["small"]["command"] = json!(["echo", answer]);
+    settings["strong"]["command"] = json!(["sh", "-c", "echo no login >&2; exit 1"]);
+    settings["strong"]["most_usd"] = json!(0.1);
+    std::fs::write(&file, settings.to_string()).unwrap();
+    let check = go(&["watch", "check"]).unwrap();
+    assert!(check.contains("works ($0.3000)"), "{check}");
+    assert!(check.contains("no login (at most $0.1000"), "{check}");
+    let status = go(&["watch", "status"]).unwrap();
+    assert!(
+        status.contains("$0.4000 of $0.5 spent, in 2 looks"),
+        "{status}"
+    );
+    assert!(status.contains("no login"), "{status}");
+    assert!(status.contains("tries again at"), "{status}");
+    let check = go(&["watch", "check"]).unwrap();
+    assert_eq!(check.matches("not asked").count(), 2, "{check}");
+    assert!(go(&["watch", "off"]).unwrap().contains("is off"));
+
+    // An agent that is asked by the second agent isn't watched itself.
+    let mut hook = program(data.path(), project.path());
+    hook.env("ALWAYSMEM_ASKING", "1").arg("hook");
+    assert_eq!(hook.output().unwrap().stdout, b"");
+    let history = go(&["history"]).unwrap();
+    assert!(history.contains("no steps found"), "{history}");
+}

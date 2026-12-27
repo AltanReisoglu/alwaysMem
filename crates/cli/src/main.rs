@@ -2,10 +2,12 @@
 
 mod hook;
 mod mcp;
+mod model;
 mod once;
 mod replay;
 mod show;
 mod tools;
+mod watch;
 
 use std::env;
 use std::io::{self, Read, Write};
@@ -142,6 +144,11 @@ enum Command {
     Ontology,
     /// Show how often the memory spoke up on its own, and what came of it
     Hints,
+    /// A second agent that reads along: turn it on or off, or see what it does
+    Watch {
+        #[command(subcommand)]
+        command: watch::WatchCommand,
+    },
     /// Show where the memory would have spoken up in a recorded run. It changes no memory
     Replay {
         /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
@@ -200,6 +207,17 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: Arguments) -> Result<ExitCode> {
+    // The second agent may ask an agent that has hooks of ours itself. What goes on there is none of our business.
+    if env::var_os(model::ASKING).is_some() {
+        match arguments.command {
+            Command::Hook => return Ok(ExitCode::SUCCESS),
+            Command::Agent { .. } => {
+                println!("{}", json!({"context": "", "allow": true}));
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => {}
+        }
+    }
     let directory = arguments.dir;
     let open = || open(directory);
     // The hooks and `agent` answer even if the memory can't be opened.
@@ -367,6 +385,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         }
         Command::Status => show_status(&mut store)?,
         Command::Hints => println!("{}", show::effects(&store.effects()?)),
+        Command::Watch { command } => watch::run(&mut store, &command)?,
         Command::Tool { name, input } => {
             let input = match input {
                 Some(input) => input,

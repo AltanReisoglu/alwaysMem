@@ -29,6 +29,7 @@ mod store;
 mod tasks;
 mod trace;
 mod view;
+mod watch;
 
 pub use agent::{Answer, Input, Moment};
 pub use compile::Hints;
@@ -47,3 +48,4 @@ pub use rules::Preference;
 pub use store::{MEMORY_VERSION, Store};
 pub use tasks::{Attempt, Closed, Item, Outcome, Status, StoredTask, Task, TaskChange};
 pub use trace::{Recorded, Step};
+pub use watch::{Began, Look, Purse, Spending, Stage, Why};

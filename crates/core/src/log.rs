@@ -271,6 +271,7 @@ mod tests {
                 held: vec![],
                 erased: vec![],
                 hint: None,
+                look: None,
                 version: "s-1".into(),
                 private: false,
                 content: None,

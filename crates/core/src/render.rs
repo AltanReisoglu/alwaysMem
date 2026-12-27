@@ -184,6 +184,7 @@ fn write_note(text: &mut String, note: &Note) {
         Author::User => "kullanıcı",
         Author::Agent => "ajan",
         Author::Tool => "araç",
+        Author::Watcher => "bellek ajanı",
         Author::Code => "alwaysMem",
     };
     let _ = write!(text, "\n- Yazan: {by}\n");

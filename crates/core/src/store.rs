@@ -325,6 +325,7 @@ impl Writer<'_> {
             held: draft.held,
             erased: draft.erased,
             hint: draft.hint,
+            look: draft.look,
             version: MEMORY_VERSION.to_owned(),
             private: draft.private,
             content,
