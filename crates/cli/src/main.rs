@@ -101,6 +101,14 @@ enum Command {
         #[arg(short, long)]
         all: bool,
     },
+    /// Show what happened so far, the older the coarser, or what one of these lines stands for
+    Life {
+        /// Such as k-12
+        id: Option<Ref>,
+        /// Look in every project
+        #[arg(short, long)]
+        all: bool,
+    },
     /// Show where the open tasks stand
     Tasks,
     /// Show what is due, and end with status 0 if something is, or 1 if nothing is
@@ -345,6 +353,11 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             if steps.is_empty() {
                 println!("no steps found");
             }
+        }
+        Command::Life { id: Some(id), .. } => println!("{}", show::opened(&store.open_line(id)?)),
+        Command::Life { id: None, all } => {
+            let (lines, left_out) = store.life(scope(all), usize::MAX)?;
+            println!("{}", show::life(&lines, left_out));
         }
         Command::Tasks => println!("{}", show::tasks(&store.open_tasks(scope(false))?)),
         Command::Due { all, json } => {

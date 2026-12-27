@@ -138,13 +138,14 @@ impl Client {
     }
 }
 
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 17] = [
     "begin",
     "change_task",
     "close",
     "finish",
     "forget",
     "history",
+    "life",
     "links",
     "obligations",
     "owe",
@@ -1018,7 +1019,7 @@ fn goes_on_whatever_the_model_does() {
 fn writes_down_what_a_turn_has_shown() {
     let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
     let (data, project) = (data.path(), project.path());
-    let answer = r#"{"notes": [{"text": "Testler 5433 portunda.", "kind": "fact", "sources": ["k-1"]}], "task": {}}"#;
+    let answer = r#"{"notes": [{"text": "Testler 5433 portunda.", "kind": "fact", "sources": ["k-1"]}], "task": {}, "happened": [{"text": "Testler 5433 portuna geçti.", "last": ""}]}"#;
     watch_with(
         data,
         project,
@@ -1036,6 +1037,15 @@ fn writes_down_what_a_turn_has_shown() {
     until("it writes", || notes().contains("Testler 5433 portunda."));
     let asked = std::fs::read_to_string(data.join("asked")).unwrap();
     assert!(asked.contains(prompt), "{asked}");
+    until("it says what happened", || {
+        let life = run(data, project, &["life"]).unwrap();
+        life.contains("1 step: Testler 5433 portuna geçti.")
+    });
+    let life = run(data, project, &["life"]).unwrap();
+    let opened = run(data, project, &["life", life.split(' ').next().unwrap()]).unwrap();
+    assert!(opened.contains(prompt), "{opened}");
+    let tool = run(data, project, &["tool", "life", "{}"]).unwrap();
+    assert!(tool.contains("Testler 5433 portuna geçti."), "{tool}");
 
     // Without a process in the background, the same happens on request.
     let settings = std::fs::read_to_string(&file).unwrap();

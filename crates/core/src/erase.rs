@@ -140,25 +140,40 @@ impl Store {
             }
         }
         // The second agent may have put it into words of its own, wherever it got to read it.
-        let gone: HashSet<String> = targets
+        let mut gone: HashSet<String> = targets
             .iter()
             .map(|id| Ref::Event(*id))
             .chain(notes.iter().map(|id| Ref::Note(*id)))
             .chain(request.what.iter().copied())
             .map(|what| what.to_string())
             .collect();
-        for row in rows.iter().filter(|row| row.kind == "look") {
+        // The lines that one look wrote about the life of the agent are written anew together.
+        let is_line = |row: &&Row| row.kind == "life";
+        for row in rows.iter().filter(is_line) {
+            if let (true, Some(look)) = (targets.contains(&row.id), &row.subject) {
+                looks.insert(look.clone());
+            }
+        }
+        for row in rows.iter().filter(|row| row.kind == "look" || is_line(row)) {
             let began = row.subject.clone().unwrap_or(format!("k-{}", row.id));
             let Some(body) = self.body(Some(&row.content))? else {
                 continue;
             };
-            let mut read = body.data["read"].as_array().into_iter().flatten();
+            let read = [&body.data["read"], &body.data["from"]];
+            let mut read = read.into_iter().filter_map(Value::as_array).flatten();
             if read.any(|what| what.as_str().is_some_and(|what| gone.contains(what))) {
                 looks.insert(began.clone());
             }
-            if row.subject.is_some() && looks.contains(&began) && targets.insert(row.id) {
-                let line = format!("{} {}", row.kind, brief(&body.data, 100));
-                plan.events.insert(row.id, line);
+            let follows = row.subject.is_some() || is_line(&row);
+            if follows && looks.contains(&began) {
+                if targets.insert(row.id) {
+                    let line = format!("{} {}", row.kind, brief(&body.data, 100));
+                    plan.events.insert(row.id, line);
+                }
+                // A coarser line that was made of this one comes later.
+                if is_line(&row) {
+                    gone.insert(Ref::Event(row.id).to_string());
+                }
             }
         }
         plan.texts.extend(wanted);

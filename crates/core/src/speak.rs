@@ -177,6 +177,7 @@ fn sift_schema() -> Value {
 }
 
 /// What a model gets to read, and the ids of all that is in there.
+#[derive(Default)]
 pub(crate) struct Material {
     pub text: String,
     pub read: Vec<Ref>,

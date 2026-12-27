@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::Result;
 use crate::event::{Body, Envelope, Kind};
 use crate::log::Position;
-use crate::{notes, obligations, people, tasks, trace, watch};
+use crate::{life, notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 9;
+const SCHEMA_VERSION: i64 = 10;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -94,6 +94,18 @@ CREATE TABLE watched (
 );
 CREATE TABLE box (
     run INTEGER PRIMARY KEY, look INTEGER NOT NULL, why TEXT NOT NULL, until INTEGER NOT NULL, said TEXT NOT NULL
+);
+CREATE TABLE life (
+    id INTEGER PRIMARY KEY, level INTEGER NOT NULL, thread INTEGER NOT NULL, project TEXT, person TEXT, run INTEGER,
+    look INTEGER, first INTEGER NOT NULL, last INTEGER NOT NULL, steps INTEGER NOT NULL, since INTEGER NOT NULL,
+    until INTEGER NOT NULL, talk INTEGER NOT NULL, text TEXT NOT NULL, part_of INTEGER, asked INTEGER,
+    tries INTEGER NOT NULL
+);
+CREATE INDEX life_open ON life (thread, last) WHERE part_of IS NULL;
+CREATE INDEX life_part_of ON life (part_of);
+CREATE INDEX life_look ON life (look);
+CREATE TABLE again (
+    look INTEGER PRIMARY KEY, asked INTEGER, tries INTEGER NOT NULL, is_done INTEGER NOT NULL
 );
 ";
 
@@ -292,6 +304,9 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
     if let Some(look) = &event.look {
         watch::apply(db, event, look, body)?;
     }
+    if event.kind == Kind::Life {
+        life::apply(db, event, body)?;
+    }
     let Some(body) = body else { return Ok(()) };
     match event.kind {
         Kind::Wake | Kind::Message | Kind::Before | Kind::After | Kind::End => {
@@ -302,7 +317,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
         Kind::Task => tasks::apply(db, event, body),
         Kind::Obligation | Kind::Job | Kind::Missed => obligations::apply(db, event, body),
         Kind::Preferences => set_meta(db, "preferences", body.data["hash"].as_str()),
-        Kind::Suggestion | Kind::Look | Kind::Erase | Kind::Import => Ok(()),
+        Kind::Suggestion | Kind::Look | Kind::Life | Kind::Erase | Kind::Import => Ok(()),
     }
 }
 

@@ -1,8 +1,8 @@
 //! How things look at a terminal and to a model.
 
 use alwaysmem_core::{
-    Count, Due, Effect, Looked, Note, Obligation, Rule, STEPS_AFTER, StoredTask, clock,
-    describe_task,
+    Count, Due, Effect, Line, Looked, Note, Obligation, Opened, Rule, STEPS_AFTER, StoredTask,
+    clock, describe_task,
 };
 use serde_json::Value;
 
@@ -91,6 +91,30 @@ pub fn look(look: &Looked) -> String {
     }
     for each in list("dropped") {
         dropped(&each["text"], &each["why"]);
+    }
+    text
+}
+
+/// The life so far. Whatever is left out is older than the lines of the same coarseness.
+pub fn life(lines: &[Line], left_out: usize) -> String {
+    let mut text: Vec<String> = lines.iter().map(|line| line.describe()).collect();
+    if left_out > 0 {
+        text.push(format!("({left_out} more lines had no room)"));
+    }
+    if text.is_empty() {
+        return "nothing yet. The second agent writes it while it reads along: alwaysmem watch on"
+            .to_owned();
+    }
+    text.join("\n")
+}
+
+pub fn opened(opened: &Opened) -> String {
+    let mut text = opened.line.describe();
+    for line in &opened.lines {
+        text.push_str(&format!("\n  {}", line.describe()));
+    }
+    for step in &opened.steps {
+        text.push_str(&format!("\n  {}", step.line(400)));
     }
     text
 }

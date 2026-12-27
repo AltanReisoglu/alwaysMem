@@ -65,6 +65,14 @@ impl Server {
     }
 
     #[tool(
+        description = "What happened here so far, oldest first and in few lines: the further back, the coarser. Open a line with its number to see what it stands for. Use it to find out when something was, or what came before.",
+        annotations(read_only_hint = true)
+    )]
+    fn life(&self, Parameters(input): Parameters<tools::Life>) -> Answer {
+        self.run(|store, context| tools::life(store, context, input))
+    }
+
+    #[tool(
         description = "Where the open work of this project stands, or one task.",
         annotations(read_only_hint = true)
     )]

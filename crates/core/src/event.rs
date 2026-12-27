@@ -45,6 +45,8 @@ pub enum Kind {
     Suggestion,
     /// The second agent read what the first one did.
     Look,
+    /// A line about a stretch of the life of the agent.
+    Life,
     Erase,
     Import,
 }
@@ -75,6 +77,7 @@ impl Kind {
             Kind::Preferences => "preferences",
             Kind::Suggestion => "suggestion",
             Kind::Look => "look",
+            Kind::Life => "life",
             Kind::Erase => "erase",
             Kind::Import => "import",
         }

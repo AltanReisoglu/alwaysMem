@@ -14,6 +14,7 @@ mod error;
 mod event;
 mod grounds;
 mod import;
+mod life;
 mod log;
 mod notes;
 mod obligations;
@@ -40,6 +41,7 @@ pub use effect::{Count, Effect, STEPS_AFTER};
 pub use erase::{ErasePlan, EraseRequest};
 pub use error::{Error, Result};
 pub use event::{Author, Context, Kind, Ref};
+pub use life::{Line, Opened, ROOM as ROOM_OF_A_LIFE};
 pub use notes::{Added, MAX_TEXT_BYTES, NewNote, Note, NoteKind, Proposal, Scope};
 pub use obligations::{
     Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,

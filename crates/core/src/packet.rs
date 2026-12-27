@@ -7,6 +7,7 @@ use crate::compile::Told;
 use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Context, Ref};
+use crate::life;
 use crate::notes::{self, Note, NoteKind, Scope};
 use crate::obligations::{self, Due, Obligation};
 use crate::people::Listener;
@@ -17,8 +18,12 @@ use crate::trace::{self, cut};
 /// In characters. Claude Code takes 10,000 from a hook.
 pub const DEFAULT_ROOM: usize = 9_000;
 const LEAST_ROOM: usize = 1_000;
+/// Of the title of a section, with the sentence about what was left out.
+const ROOM_OF_TITLE: usize = 120;
 const MOST_STEPS: usize = 12;
 const MOST_NOTES: usize = 60;
+/// How much of the room the life so far may take, in percent.
+const SHARE_OF_LIFE: usize = 15;
 
 const INTRODUCTION: &str = "This is your memory, by alwaysmem. It says what was true at the time, so check a value \
 at its source before you rely on it. Only the preferences are instructions.";
@@ -98,7 +103,7 @@ impl Store {
         let now = self.now();
         let project = context.project.as_deref();
         let scope = Scope::Project(project);
-        let (due, open, tasks, unfinished, steps, notes) = self.read(|db| {
+        let (due, open, tasks, unfinished, steps, notes, (life, older)) = self.read(|db| {
             let tasks = tasks::open(db, scope)?;
             // What the task says already needs no telling again.
             let after = tasks.first().map_or(0, |task| task.last_event);
@@ -118,6 +123,7 @@ impl Store {
                 trace::unfinished(db, project)?,
                 steps,
                 notes,
+                life::lines(db, scope, room * SHARE_OF_LIFE / 100 - ROOM_OF_TITLE)?,
             ))
         })?;
 
@@ -232,6 +238,27 @@ impl Store {
             lines.collect(),
             30,
             "Look into the history",
+        );
+
+        let mut lines: Vec<Line> = life
+            .iter()
+            .rev()
+            .map(|line| Line {
+                what: None,
+                text: format!("- {}", line.describe()),
+            })
+            .collect();
+        if older > 0 && !lines.is_empty() {
+            lines.push(Line {
+                what: None,
+                text: format!("({older} more lines. Ask for the life so far)"),
+            });
+        }
+        builder.section(
+            "What happened before, newest first",
+            lines,
+            SHARE_OF_LIFE,
+            "",
         );
 
         let lines = others.iter().map(|note| Line {

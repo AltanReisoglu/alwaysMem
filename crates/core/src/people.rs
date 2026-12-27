@@ -21,7 +21,7 @@ pub enum Listener {
 }
 
 /// The tables with a `person` that alone may hear what is in the row.
-const TABLES: [&str; 5] = ["event", "note", "task", "obligation", "job"];
+const TABLES: [&str; 6] = ["event", "note", "task", "obligation", "job", "life"];
 
 /// Until somebody says who is listening, nobody in particular is.
 pub(crate) fn prepare(db: &Connection) -> Result<()> {

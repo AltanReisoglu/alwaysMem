@@ -4,7 +4,7 @@
 
 use alwaysmem_core::{
     Added, Author, Begin, Context, End, Job, JobState, NewNote, NewObligation, Note, NoteKind,
-    Recorded, Ref, Scope, Store, TaskChange, clock,
+    ROOM_OF_A_LIFE, Recorded, Ref, Scope, Store, TaskChange, clock,
 };
 use rmcp::schemars;
 use serde::Deserialize;
@@ -120,6 +120,16 @@ pub struct History {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Life {
+    /// The number of one line, such as k-12, to see what it stands for: finer lines, and in the end the steps.
+    id: Option<Ref>,
+    /// True to look in other projects too.
+    #[serde(default)]
+    all_projects: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Tasks {
     /// Such as g-12. Without it, all open tasks of this project.
     id: Option<Ref>,
@@ -212,6 +222,7 @@ pub fn call(store: &mut Store, context: &Context, name: &str, input: Value) -> R
         "update" => update(store, context, read(input)?),
         "forget" => forget(store, read(input)?),
         "history" => history(store, context, read(input)?),
+        "life" => life(store, context, read(input)?),
         "tasks" => tasks(store, context, read(input)?),
         "change_task" => change_task(store, context, read(input)?),
         "obligations" => obligations(store, context, read(input)?),
@@ -327,6 +338,22 @@ pub fn history(store: &mut Store, context: &Context, input: History) -> Result<R
         lines.join("\n")
     };
     Reply::new(text, json!({"steps": steps}))
+}
+
+pub fn life(store: &mut Store, context: &Context, input: Life) -> Result<Reply> {
+    if let Some(id) = input.id {
+        let opened = store.open_line(id)?;
+        return Reply::new(
+            show::opened(&opened),
+            json!({"line": opened.line, "lines": opened.lines, "steps": opened.steps}),
+        );
+    }
+    let scope = scope(context, input.all_projects);
+    let (lines, left_out) = store.life(scope, ROOM_OF_A_LIFE)?;
+    Reply::new(
+        show::life(&lines, left_out),
+        json!({"lines": lines, "left_out": left_out}),
+    )
 }
 
 pub fn tasks(store: &mut Store, context: &Context, input: Tasks) -> Result<Reply> {

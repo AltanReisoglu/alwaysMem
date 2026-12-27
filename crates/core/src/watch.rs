@@ -11,6 +11,7 @@ use serde_json::{Value, json};
 use crate::clock::midnight;
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
+use crate::life;
 use crate::people::Listener;
 use crate::reflex::{self, Rule};
 use crate::speak::{self, Said};
@@ -52,6 +53,8 @@ pub enum Why {
     Cut,
     /// A long turn that goes on.
     Many,
+    /// A stretch of the life so far needs a line.
+    Life,
 }
 
 /// The two things that it does.
@@ -75,12 +78,13 @@ impl Why {
             Why::End => "end",
             Why::Cut => "cut",
             Why::Many => "many",
+            Why::Life => "life",
         }
     }
 
     pub fn errand(self) -> Errand {
         match self {
-            Why::End | Why::Cut | Why::Many => Errand::Write,
+            Why::End | Why::Cut | Why::Many | Why::Life => Errand::Write,
             _ => Errand::Speak,
         }
     }
@@ -295,7 +299,10 @@ impl Store {
                 Asking::NotNow => return Ok(None),
             }
         }
-        Ok(None)
+        match errand {
+            Errand::Speak => Ok(None),
+            Errand::Write => life::question(self, plan),
+        }
     }
 
     /// Takes in what the model answered, with what it cost in millionths of a dollar if anybody knows.
@@ -305,11 +312,33 @@ impl Store {
         spent: Option<u64>,
         answer: std::result::Result<&Value, &Problem>,
     ) -> Result<()> {
+        // Something that the model has read may have been erased since. Then its words must not stay either.
+        let erased = Problem {
+            text: "something was erased in the meantime".to_owned(),
+            is_down: false,
+        };
+        let answer = match self.has_erased_since(question.began)? {
+            true => Err(&erased),
+            false => answer,
+        };
         self.end_look(question.began, spent, answer)?;
         if answer.is_ok() {
             self.settle(question.began)?;
         }
         Ok(())
+    }
+
+    fn has_erased_since(&mut self, event: Ref) -> Result<bool> {
+        let Ref::Event(number) = event else {
+            return Err(Error::NotFound(event));
+        };
+        self.read(|db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT EXISTS (SELECT 1 FROM event WHERE kind = 'erase' AND id > ?1)",
+                )?
+                .query_row([number], |row| row.get(0))?)
+        })
     }
 
     /// Finishes what a crash has left: answers that are in the log, but not what follows from them. Whoever asks the
@@ -347,16 +376,16 @@ impl Store {
             };
             drop(writer);
             let data = match (asked, answered) {
+                (Some(asked), Some(answered)) if why == Why::Life => {
+                    let answer = &answered.data["answer"];
+                    life::take_in(&mut store.write()?, &asked, began, answer)?
+                }
                 (Some(asked), Some(answered)) => {
-                    let read = serde_json::from_value::<Vec<Ref>>(asked.data["read"].clone());
-                    let (answer, read) = (&answered.data["answer"], read.unwrap_or_default());
+                    let (answer, read) = (&answered.data["answer"], read_by(&asked));
                     match why.errand() {
                         Errand::Speak if why.is_sifted() => speak::sifted(why, answer, &read),
                         Errand::Speak => speak::check(&store.write()?, answer, &read)?,
-                        Errand::Write => {
-                            let after = asked.data["after"].as_u64().unwrap_or_default();
-                            write::take_in(store, &context, answer, read, after)?
-                        }
+                        Errand::Write => write::take_in(store, &asked, began, answer)?,
                     }
                 }
                 _ => json!({}),
@@ -491,6 +520,11 @@ pub(crate) fn body_of(writer: &Writer, event: Ref) -> Result<Option<Body>> {
         .optional()?
         .flatten();
     writer.store().body(content.as_deref())
+}
+
+/// What the model got to see.
+pub(crate) fn read_by(asked: &Body) -> Vec<Ref> {
+    serde_json::from_value(asked.data["read"].clone()).unwrap_or_default()
 }
 
 /// Writes down that a model is about to be asked, if there is money for it. `read` in `data` is what it gets to see.
@@ -826,6 +860,9 @@ pub(crate) fn apply(
 ) -> Result<()> {
     let text = |name: &str| body.and_then(|body| body.data[name].as_str());
     let run = body.map(|body| body.context.run_number());
+    if let (Why::Life, Some(body)) = (look.why, body) {
+        life::look(db, event, look, body)?;
+    }
     match (look.stage, event.subject) {
         (Stage::Wanted, _) => {
             if let (Some(run), Some(body)) = (run, body) {
@@ -857,6 +894,7 @@ pub(crate) fn apply(
                     "DELETE FROM news WHERE run = ?1 AND event <= ?2 AND why NOT IN ('end', 'cut', 'many')",
                 )?
                 .execute(params![run, look.until])?,
+                Errand::Write if look.why == Why::Life => 0,
                 // It counts as a try until there is an answer.
                 Errand::Write => db
                     .prepare_cached("UPDATE watched SET tries = tries + 1 WHERE run = ?1")?

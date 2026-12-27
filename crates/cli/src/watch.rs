@@ -42,6 +42,9 @@ pub enum WatchCommand {
         /// The most that it may spend in a day, in dollars. With a subscription it is a part of your limits instead
         #[arg(long)]
         daily: Option<f64>,
+        /// Also read what happened before it was turned on, bit by bit and within the same limit
+        #[arg(long)]
+        past: bool,
     },
     /// Stop it. What it wrote stays
     Off,
@@ -242,7 +245,7 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
     let directory = store.directory().to_owned();
     let mut settings = Settings::read(&directory)?;
     match command {
-        WatchCommand::On { daily } => {
+        WatchCommand::On { daily, past } => {
             if let Some(daily) = daily {
                 if !daily.is_finite() || *daily < 0.0 {
                     return Err("--daily takes dollars, such as 0.25".into());
@@ -251,6 +254,9 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
             }
             if !settings.on {
                 settings.since = store.last_event()?;
+            }
+            if *past {
+                settings.since = 0;
             }
             settings.on = true;
             settings.write(&directory)?;
