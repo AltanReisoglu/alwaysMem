@@ -150,6 +150,13 @@ pub struct Obligation {
     pub what: NewObligation,
 }
 
+pub(crate) struct Settled {
+    pub id: Ref,
+    pub at: u64,
+    pub kept: bool,
+    pub what: String,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum JobState {
@@ -843,6 +850,32 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Obligation> {
     })
 }
 
+/// What was closed after `since`, the latest first: when, whether it was kept, and what it was.
+///
+/// Not the note with it. That may come from a talk with somebody else.
+pub(crate) fn settled(
+    db: &Connection,
+    scope: Scope,
+    since: u64,
+    most: usize,
+) -> Result<Vec<Settled>> {
+    let (everywhere, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT id, closed_at, kept, obligation ->> 'what' FROM heard_obligation
+         WHERE NOT open AND closed_at > ?1 AND (?2 OR project IS NULL OR project IS ?3)
+         ORDER BY closed_at DESC, id DESC LIMIT ?4",
+    )?;
+    let rows = statement.query_map(params![since, everywhere, project, most], |row| {
+        Ok(Settled {
+            id: Ref::Obligation(row.get(0)?),
+            at: row.get(1)?,
+            kept: row.get(2)?,
+            what: row.get(3)?,
+        })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// What is due at `now`, and every job that nobody knows the end of.
 pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
     let mut found = Vec::new();
@@ -963,7 +996,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     )?;
                 }
                 db.prepare_cached(
-                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7)",
+                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7, NULL, NULL)",
                 )?
                 .execute(params![
                     id,
@@ -978,9 +1011,10 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
             Ok(Change::Close { how, .. }) => {
                 // What was cancelled stops nothing any more. What was done still does.
                 db.prepare_cached(
-                    "UPDATE obligation SET open = 0, matches = CASE WHEN ?2 THEN NULL ELSE matches END WHERE id = ?1",
+                    "UPDATE obligation SET open = 0, matches = CASE WHEN ?2 THEN matches END, kept = ?2, closed_at = ?3
+                     WHERE id = ?1",
                 )?
-                .execute(params![id, how == End::Cancelled])?;
+                .execute(params![id, how == End::Kept, event.at])?;
             }
             Err(_) => return bad(),
         },

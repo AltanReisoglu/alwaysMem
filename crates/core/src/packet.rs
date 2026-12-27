@@ -22,6 +22,9 @@ const LEAST_ROOM: usize = 1_000;
 const ROOM_OF_TITLE: usize = 120;
 const MOST_STEPS: usize = 12;
 const MOST_NOTES: usize = 60;
+/// A task may go on naming something as the next step that was done long ago, in a talk with somebody else.
+const SETTLED_LATELY: u64 = 3 * 24 * 60 * 60 * 1000;
+const MOST_SETTLED: usize = 5;
 /// How much of the room the life so far may take, in percent.
 const SHARE_OF_LIFE: usize = 15;
 
@@ -103,7 +106,7 @@ impl Store {
         let now = self.now();
         let project = context.project.as_deref();
         let scope = Scope::Project(project);
-        let (due, open, tasks, unfinished, steps, notes, (life, older)) = self.read(|db| {
+        let (due, (open, settled), tasks, unfinished, steps, notes, (life, older)) = self.read(|db| {
             let tasks = tasks::open(db, scope)?;
             // What the task says already needs no telling again.
             let after = tasks.first().map_or(0, |task| task.last_event);
@@ -118,7 +121,15 @@ impl Store {
             mark(db, &mut notes)?;
             Ok((
                 obligations::due(db, scope, now)?,
-                obligations::all(db, scope, true)?,
+                (
+                    obligations::all(db, scope, true)?,
+                    obligations::settled(
+                        db,
+                        scope,
+                        now.saturating_sub(SETTLED_LATELY),
+                        MOST_SETTLED,
+                    )?,
+                ),
                 tasks,
                 trace::unfinished(db, project)?,
                 steps,
@@ -196,6 +207,23 @@ impl Store {
             });
         }
         builder.section("What you owe", lines, 30, "Ask for the obligations");
+
+        let lines = settled.iter().map(|settled| Line {
+            what: Some(settled.id),
+            text: format!(
+                "- {} {} {}: {}",
+                settled.id,
+                if settled.kept { "done" } else { "cancelled" },
+                local(settled.at),
+                cut(&settled.what, 200)
+            ),
+        });
+        builder.section(
+            "Settled lately. Don't do it again, even if a task still names it",
+            lines.collect(),
+            15,
+            "Look into the history",
+        );
 
         let mut lines = Vec::new();
         if let Some((current, others)) = tasks.split_first() {
