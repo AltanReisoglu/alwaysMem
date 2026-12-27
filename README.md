@@ -214,7 +214,7 @@ echo '{"person": "telegram:123", "text": "Parti cuma günü"}' | alwaysmem agent
 ```
 
 - Herkes için olan bir şey açıkça paylaşılır: araçlarda `"share": true`, terminalde `--share`. Paylaşılan metnin tamamını herkes görür.
-- Bir kişinin "bana akşam yazma" gibi kuralı da kendiliğinden paylaşılmaz. Paylaşılmazsa ajan başkasıyla konuşurken veya kendi başına çalışırken onu bilmez. Araç, kaydederken bunu ajana söyler.
+- Ajan bir kişiyle konuşurken not yazıyorsa kimin bileceğini söylemek zorundadır. `"share": false` olan bir notu, örneğin "bana akşam yazma" kuralını, ajan başkasıyla konuşurken veya kendi başına çalışırken bilmez.
 - `person` göndermeyen ajan yalnızca herkese ait olanı duyar. Ayrıca kaç kişiye özel işin vaktinin geldiğini, ne olduğunu görmeden, öğrenir.
 - Terminalde siz her şeyi görürsünüz. `--person` ile bir kişinin gördüğüne bakabilirsiniz. Okunur Markdown dosyalarına kişiye özel hiçbir şey yazılmaz.
 - Anahtarlı işler herkes için ortaktır: birinin yaptırdığı iş, başkası isteyince de ikinci kez yapılmaz.

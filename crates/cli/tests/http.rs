@@ -138,7 +138,7 @@ fn says_the_same_as_the_program() {
 #[test]
 fn keeps_what_one_person_said_from_the_others() {
     let server = start(tempdir().unwrap());
-    let secret = json!({"text": "Ali'ye saat alınacak"});
+    let secret = json!({"text": "Ali'ye saat alınacak", "share": false});
     server.ask("/tool/remember?project=/bot&person=ali", &secret);
     let found = |person: &str| {
         let path = format!("/tool/recent?project=/bot{person}");

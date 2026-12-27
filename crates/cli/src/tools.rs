@@ -55,9 +55,8 @@ pub struct Remember {
     /// True to keep it out of the files that people read.
     #[serde(default)]
     private: bool,
-    /// True if you also need it while you talk with others or work on your own, such as a rule about when somebody may be written to, or a number for a report. Everybody may hear all of its text then, so leave out what is private. By default only the person you are talking with hears of it, if there are several.
-    #[serde(default)]
-    share: bool,
+    /// Has to be there if you talk with several people. True if you also need it while you talk with others or work on your own, such as a price, a number for a report, or a rule about when somebody may be written to. Everybody may hear all of its text then, so leave out what is private. False if only the person you are talking with may hear it, such as a secret.
+    share: Option<bool>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -274,6 +273,16 @@ pub fn call(store: &mut Store, context: &Context, name: &str, input: Value) -> R
 }
 
 pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result<Reply> {
+    if let (Some(person), None) = (&context.person, input.share) {
+        // Either way it is lost on somebody or told to somebody, so this can't be guessed.
+        return Err(format!(
+            "not saved yet: say with `share` who gets to know it. true: everybody, so you know it too while you talk \
+             with others or work on your own, such as a price, a number for a report, or a rule about when to write to \
+             {person}. false: only {person}, such as a secret. If only a part of it is private, save that on its own"
+        )
+        .into());
+    }
+    let share = input.share.unwrap_or(false);
     let mut context = context.clone();
     if input.global {
         context.project = None;
@@ -287,10 +296,10 @@ pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result
         when: input.when,
         sources: input.sources,
         private: input.private,
-        share: input.share,
+        share,
         ..NewNote::default()
     };
-    let person = context.person.as_deref().filter(|_| !input.share);
+    let person = context.person.as_deref().filter(|_| !share);
     added(store.add(&context, Author::Agent, note)?, person)
 }
 
@@ -309,9 +318,7 @@ pub fn added(added: Added, person: Option<&str>) -> Result<Reply> {
     };
     if let (true, Some(person)) = (new, person) {
         text.push_str(&format!(
-            ". Only {person} gets to hear it: while you talk with somebody else or work on your own, you won't know it. \
-             If you need it then too, such as a rule about when to write to {person} or a number for a report, save it \
-             again with `share`: true, without what is private"
+            ". Only {person} gets to hear it: while you talk with somebody else or work on your own, you won't know it"
         ));
     }
     Reply::new(text, json!({"id": id, "new": new}))

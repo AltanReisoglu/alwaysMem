@@ -162,7 +162,7 @@ def main(folder):
     print("ok: the packet in a new session")
 
     seen, _ = turn(agent("third", platform="telegram", user_id="1"), "Hi",
-                   remember(text="The surprise party is on Friday"), "Fine")
+                   remember(text="The surprise party is on Friday", share=False), "Fine")
     for session, user, knows in [("fourth", "1", True), ("fifth", "2", False)]:
         seen, _ = turn(agent(session, platform="telegram", user_id=user), "The surprise party?", "Well")
         assert ("Friday" in last(seen[0], "user")) == knows, last(seen[0], "user")

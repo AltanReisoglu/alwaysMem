@@ -142,7 +142,8 @@ class PluginTest(unittest.TestCase):
     def test_tells_nobody_what_somebody_else_said(self):
         hermes = Hermes(people={"telegram:2": "telegram:1", "telegram:9": ""})
         hermes.hears("Hi", session="a", platform="telegram", sender="1")
-        hermes.remembers("The surprise party is on Friday")
+        self.assertIn("share", hermes.remembers("The surprise party is on Friday")["error"])
+        hermes.remembers("The surprise party is on Friday", share=False)
         party = "When is the surprise party?"
         self.assertIn("Friday", hermes.hears(party, session="b", platform="telegram", sender="1"))
         self.assertIn("Friday", hermes.hears(party, session="c", platform="telegram", sender="2"))
@@ -154,7 +155,7 @@ class PluginTest(unittest.TestCase):
         group = {"HERMES_SESSION_CHAT_ID": "77", "HERMES_SESSION_CHAT_TYPE": "group"}
         with mock.patch.dict(os.environ, group):
             self.assertNotIn("Friday", hermes.hears(party, session="h", platform="telegram", sender="1"))
-            hermes.remembers("The group meets at the harbour")
+            hermes.remembers("The group meets at the harbour", share=False)
             self.assertIn("harbour", hermes.hears("harbour?", session="i", platform="telegram", sender="3"))
         self.assertNotIn("harbour", hermes.hears("harbour?", session="j", platform="telegram", sender="1"))
         # What the owner allowed to be for everybody.
@@ -165,7 +166,7 @@ class PluginTest(unittest.TestCase):
     def test_an_agent_that_it_starts_works_for_the_same_person(self):
         hermes = Hermes()
         hermes.hears("Hi", session="a", platform="telegram", sender="1")
-        hermes.remembers("The surprise party is on Friday")
+        hermes.remembers("The surprise party is on Friday", share=False)
         self.assertIn("Friday", hermes.hears("Order a cake", session="child", platform="telegram", parent="a"))
         hermes.uses("terminal", {"command": "order cake"}, terminal("ok"))
         self.assertNotIn("Order a cake", self.alwaysmem("history", "cake"))

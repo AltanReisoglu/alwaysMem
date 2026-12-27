@@ -116,11 +116,11 @@ fn bot() -> Bot {
     let mut done = |name: &str, input: Value| it.done(ali, name, input);
     done(
         "remember",
-        json!({"text": "Hediye zümrüt olacak.", "sources": ["k-3"]}),
+        json!({"text": "Hediye zümrüt olacak.", "sources": ["k-3"], "share": false}),
     );
     done(
         "remember",
-        json!({"text": "Önce zümrüt fiyatına bak.", "kind": "constraint", "when": "./al.sh", "global": true}),
+        json!({"text": "Önce zümrüt fiyatına bak.", "kind": "constraint", "when": "./al.sh", "global": true, "share": false}),
     );
     done(
         "change_task",
@@ -303,12 +303,20 @@ fn sharing_takes_a_word() {
     let again = it.done(
         Some("veli"),
         "remember",
-        json!({"text": "Hediye zümrüt olacak."}),
+        json!({"text": "Hediye zümrüt olacak.", "share": false}),
     );
     assert_eq!(again["new"], true);
 
     let text = "Depo saat 18:00 kapanır.";
-    let first = it.done(Some("ali"), "remember", json!({"text": text}));
+    // Who gets to know it can't be guessed.
+    let (asked, ok) = it.tool(Some("ali"), "remember", json!({"text": text}));
+    assert!(!ok && asked.contains("`share`"), "{asked}");
+    assert!(!hears(&mut it, Some("ali"), text));
+    let first = it.done(
+        Some("ali"),
+        "remember",
+        json!({"text": text, "share": false}),
+    );
     assert!(!hears(&mut it, Some("veli"), text) && !hears(&mut it, None, text));
     let shared = it.done(
         Some("ali"),
