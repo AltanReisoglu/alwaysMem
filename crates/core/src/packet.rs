@@ -174,7 +174,7 @@ impl Store {
             },
         });
         builder.section(
-            "Constraints",
+            "Constraints, which hold until the user says otherwise",
             lines.collect(),
             20,
             "Recall them before you act",

@@ -76,7 +76,9 @@ If something in the memory below isn't true any more, write what is true now, an
 in `links`. If you can't tell which of two is true, use `contradicts`.
 
 `kind`: `constraint` only for a rule that the user has set and that has to hold from now on. `decision` for a choice, \
-with the reason if somebody gave one. Everything else is a `fact`.
+with the reason if somebody gave one. Everything else is a `fact`. What the user says about the work at hand, such as \
+\"don't send it now\" or \"only this file for today\", is no rule. It ends with this work, and a later agent that takes \
+it for a rule refuses what the user asks for then. If the work goes on later, it belongs in `task`, or else nowhere.
 
 Task. If the work isn't finished, or the memory below has an open task for it, say in `task` what has changed: what \
 is done, what comes next, what was tried and didn't work, and why. `id` is the id of the open task, or `new`. A new \
