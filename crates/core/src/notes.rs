@@ -39,6 +39,21 @@ impl NoteKind {
     }
 }
 
+/// A link that nobody has confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub link: LinkKind,
+    /// Such as `n-12` or `file:/full/path`.
+    pub to: String,
+}
+
+impl Proposal {
+    /// The name of the link in the view, which tells it from one that is known to hold.
+    pub(crate) fn name(link: LinkKind) -> String {
+        format!("{}?", link.name())
+    }
+}
+
 /// What the writer of a note gives.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +74,9 @@ pub struct NewNote {
     /// The steps that show it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Ref>,
+    /// How it goes together with other things, as far as a model can tell.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub proposes: Vec<Proposal>,
     /// Keep it out of the files that are made for reading.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
@@ -498,6 +516,9 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 private: event.private,
                 belongs_to: body.context.person.clone().filter(|_| !new.share),
             };
+            for each in &new.proposes {
+                view::link(db, &what.to_string(), &Proposal::name(each.link), &each.to)?;
+            }
             let erased = view::erased(db)?;
             let gone =
                 |source: &Ref| matches!(source, Ref::Event(number) if erased.contains(number));

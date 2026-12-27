@@ -13,7 +13,9 @@ use std::process::{Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use alwaysmem_core::{Began, Context, Plan, Purse, Question, Reader, Store, Strength, Why, clock};
+use alwaysmem_core::{
+    Began, Context, Errand, Plan, Problem, Purse, Question, Reader, Store, Strength, Why, clock,
+};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -63,6 +65,15 @@ pub struct Settings {
     /// Nothing that happened up to this event is read. It is the last one from when this was turned on.
     #[serde(default)]
     pub since: u64,
+    /// Whether it tells an agent what that one overlooks.
+    #[serde(default = "yes")]
+    pub hints: bool,
+    /// Whether it writes down what will be needed later.
+    #[serde(default = "yes")]
+    pub notes: bool,
+    /// Which model does that.
+    #[serde(default)]
+    pub writer: Writer,
     /// How long the first agent waits before work that others will notice.
     #[serde(default = "patience")]
     pub patience_seconds: f64,
@@ -77,6 +88,18 @@ pub struct Settings {
 
 fn most_looks() -> u64 {
     MOST_LOOKS
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Writer {
+    #[default]
+    Small,
+    Strong,
+}
+
+fn yes() -> bool {
+    true
 }
 
 fn patience() -> f64 {
@@ -94,6 +117,9 @@ impl Default for Settings {
             daily_usd: 0.25,
             daily_looks: MOST_LOOKS,
             since: 0,
+            hints: true,
+            notes: true,
+            writer: Writer::Small,
             patience_seconds: patience(),
             idle_minutes: idle_minutes(),
             small: Model::claude("claude-haiku-5-5", 0.02),
@@ -145,7 +171,12 @@ impl Settings {
             purse: self.purse(),
             small: reader(&self.small),
             strong: reader(&self.strong),
-            speaks: true,
+            speaks: self.hints,
+            writes: self.notes,
+            writer: match self.writer {
+                Writer::Small => Strength::Small,
+                Writer::Strong => Strength::Strong,
+            },
             patience: (self.patience_seconds.max(0.0) * 1000.0) as u64,
         })
     }
@@ -239,8 +270,10 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
             };
             store.settle_looks()?;
             let mut looks = 0;
-            while look(store, &settings)? {
-                looks += 1;
+            for errand in [Errand::Write, Errand::Speak] {
+                while look(store, &settings, errand)? {
+                    looks += 1;
+                }
             }
             println!("looked {looks} times");
         }
@@ -273,6 +306,21 @@ fn live(store: &mut Store, directory: &Path) -> Result<()> {
         Err(_) => true,
     };
     store.settle_looks()?;
+    // What the agent has to hear at once doesn't wait until something else is written down.
+    thread::scope(|scope| {
+        let writing = scope.spawn(|| {
+            let mut store =
+                crate::open(Some(directory.to_owned())).map_err(|error| error.to_string())?;
+            attend_to(&mut store, Errand::Write, is_current).map_err(|error| error.to_string())
+        });
+        attend_to(store, Errand::Speak, is_current)?;
+        Ok(writing.join().map_err(|_| "it broke down")??)
+    })
+}
+
+/// Does one of its two jobs until there has been nothing to do for a while.
+fn attend_to(store: &mut Store, errand: Errand, is_current: impl Fn() -> bool) -> Result<()> {
+    let directory = store.directory().to_owned();
     let mut seen = None;
     let (mut changed, mut looked) = (Instant::now(), Instant::now());
     let mut idle = Duration::MAX;
@@ -280,14 +328,14 @@ fn live(store: &mut Store, directory: &Path) -> Result<()> {
         let end = store.end_of_log()?;
         let is_new = seen != Some(end);
         if is_new || looked.elapsed() > LONG_PAUSE {
-            let settings = Settings::read(directory)?;
+            let settings = Settings::read(&directory)?;
             if !settings.on || !is_current() {
                 return Ok(());
             }
             let minutes = settings.idle_minutes.clamp(0.001, 1_440.0);
             idle = Duration::from_secs_f64(minutes * 60.0);
             seen = Some(end);
-            while look(store, &settings)? {
+            while look(store, &settings, errand)? {
                 // What it writes itself is no news.
                 seen = Some(store.end_of_log()?);
             }
@@ -309,11 +357,11 @@ fn inode(path: &Path) -> io::Result<(u64, u64)> {
 }
 
 /// Looks once, if there is something to look at.
-fn look(store: &mut Store, settings: &Settings) -> Result<bool> {
+fn look(store: &mut Store, settings: &Settings, errand: Errand) -> Result<bool> {
     let Some(plan) = settings.plan() else {
         return Ok(false);
     };
-    let Some(question) = store.next_look(&plan)? else {
+    let Some(question) = store.next_look(&plan, errand)? else {
         return Ok(false);
     };
     ask(store, settings, &question)?;
@@ -327,8 +375,7 @@ fn ask(store: &mut Store, settings: &Settings, question: &Question) -> Result<()
         &question.schema,
         &question.text,
     );
-    let answer = asked.answer.as_ref().map_err(String::as_str);
-    store.hear(question, asked.spent, answer)?;
+    store.hear(question, asked.spent, asked.answer.as_ref())?;
     Ok(())
 }
 
@@ -401,9 +448,12 @@ fn check(store: &mut Store, settings: &Settings, model: &Model) -> Result<String
         .answer
         .and_then(|answer| match answer["sum"].as_i64() {
             Some(42) => Ok(answer),
-            _ => Err(format!("it was asked for 17 + 25 and answered {answer}")),
+            _ => Err(Problem {
+                text: format!("it was asked for 17 + 25 and answered {answer}"),
+                is_down: false,
+            }),
         });
-    store.end_look(began, asked.spent, answer.as_ref().map_err(String::as_str))?;
+    store.end_look(began, asked.spent, answer.as_ref())?;
     let cost = match asked.spent {
         Some(spent) => dollars(spent),
         None => format!("at most {}, it doesn't say", dollars(model.most())),
@@ -413,7 +463,7 @@ fn check(store: &mut Store, settings: &Settings, model: &Model) -> Result<String
             store.finish_look(began)?;
             format!("works ({cost})")
         }
-        Err(problem) => format!("doesn't work: {problem} ({cost})"),
+        Err(problem) => format!("doesn't work: {} ({cost})", problem.text),
     })
 }
 

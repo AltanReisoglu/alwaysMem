@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 use std::time::UNIX_EPOCH;
 
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::clock::local;
 use crate::error::Result;
@@ -31,9 +31,28 @@ pub(crate) fn doubts(note: &Note) -> String {
 /// Marks the notes whose files have changed.
 pub(crate) fn mark(db: &Connection, notes: &mut [Note]) -> Result<()> {
     for note in notes {
-        note.look_again = change(db, note)?;
+        note.look_again = match newer(db, note)? {
+            Some(newer) => Some(newer),
+            None => change(db, note)?,
+        };
     }
     Ok(())
+}
+
+/// What the second agent wrote later on, and holds against this note.
+fn newer(db: &Connection, note: &Note) -> Result<Option<String>> {
+    let row: Option<(u64, String)> = db
+        .prepare_cached(
+            "SELECT heard_note.id, link.kind FROM link JOIN heard_note ON 'n-' || heard_note.id = link.origin
+             WHERE link.target = ?1 AND link.kind IN ('supersedes?', 'contradicts?') AND heard_note.state = 'active'
+             ORDER BY heard_note.id DESC LIMIT 1",
+        )?
+        .query_row([note.id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .optional()?;
+    Ok(row.map(|(id, kind)| match kind.as_str() {
+        "supersedes?" => format!("n-{id} is newer and may have taken its place"),
+        _ => format!("n-{id} says otherwise"),
+    }))
 }
 
 /// The first change of a file that the note rests on.

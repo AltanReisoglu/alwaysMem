@@ -18,7 +18,7 @@ use crate::log::{Line, Log, Position, lock};
 use crate::people::{self, Listener};
 use crate::trace::{self, Recorded};
 use crate::view::{self, View};
-use crate::watch::Plan;
+use crate::watch::{Errand, Plan};
 
 /// The memory itself has a version, which will rise with every lesson that the gate lets in.
 pub const MEMORY_VERSION: &str = "s-1";
@@ -40,8 +40,8 @@ pub struct Store {
     pub(crate) listener: Listener,
     /// How the second agent works, if there is one.
     pub(crate) plan: Option<Plan>,
-    /// Up to where there was nothing to say about each run.
-    pub(crate) passed: HashMap<i64, u64>,
+    /// Up to where there was nothing to do for each run.
+    pub(crate) passed: HashMap<(Errand, i64), u64>,
 }
 
 impl Store {

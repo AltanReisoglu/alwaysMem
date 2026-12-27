@@ -8,8 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alwaysmem_core::{
-    Answer, Author, EraseRequest, Hints, Moment, NewNote, NoteKind, Plan, Purse, Question, Reader,
-    Ref, Rule, Store,
+    Answer, Author, EraseRequest, Errand, Hints, Moment, NewNote, NoteKind, Plan, Purse, Question,
+    Reader, Ref, Rule, Store, Strength,
 };
 use common::{Fixture, HOUR, input, note, project};
 use serde_json::{Value, json};
@@ -28,6 +28,8 @@ fn plan() -> Plan {
         small: reader("small"),
         strong: reader("strong"),
         speaks: true,
+        writes: false,
+        writer: Strength::Small,
         patience: 0,
     }
 }
@@ -60,7 +62,10 @@ fn step(store: &mut Store, command: &str, output: &str, ok: bool) -> Answer {
 }
 
 fn look(store: &mut Store) -> Question {
-    store.next_look(&plan()).unwrap().expect("there is news")
+    store
+        .next_look(&plan(), Errand::Speak)
+        .unwrap()
+        .expect("there is news")
 }
 
 fn say(store: &mut Store, question: &Question, text: &str, about: &[Ref]) {
@@ -101,7 +106,7 @@ fn says_what_was_overlooked_once() {
     );
     assert!(question.text.contains("Şunu düzelt"), "{}", question.text);
     assert_eq!(
-        store.next_look(&plan()).unwrap(),
+        store.next_look(&plan(), Errand::Speak).unwrap(),
         None,
         "it is looking already"
     );
@@ -130,7 +135,7 @@ fn says_what_was_overlooked_once() {
         "Error: connection refused by 5432",
         false,
     );
-    assert_eq!(store.next_look(&plan()).unwrap(), None);
+    assert_eq!(store.next_look(&plan(), Errand::Speak).unwrap(), None);
     for _ in 0..10 {
         next(store);
     }
@@ -397,7 +402,11 @@ fn looks_only_at_what_matters() {
     let mut fixture = Fixture::new();
     let store = &mut fixture.store;
     message(store, "Merhaba");
-    assert_eq!(store.next_look(&plan()).unwrap(), None, "it knows nothing");
+    assert_eq!(
+        store.next_look(&plan(), Errand::Speak).unwrap(),
+        None,
+        "it knows nothing"
+    );
     store
         .add(
             &project(),
@@ -406,7 +415,7 @@ fn looks_only_at_what_matters() {
         )
         .unwrap();
     step(store, "ls", "a.txt", true);
-    assert_eq!(store.next_look(&plan()).unwrap(), None);
+    assert_eq!(store.next_look(&plan(), Errand::Speak).unwrap(), None);
     step(
         store,
         "make test",
@@ -416,12 +425,17 @@ fn looks_only_at_what_matters() {
 
     // What happened before it was turned on is none of its business.
     let since = store.last_event().unwrap();
-    assert_eq!(store.next_look(&Plan { since, ..plan() }).unwrap(), None);
+    assert_eq!(
+        store
+            .next_look(&Plan { since, ..plan() }, Errand::Speak)
+            .unwrap(),
+        None
+    );
     let off = Plan {
         speaks: false,
         ..plan()
     };
-    assert_eq!(store.next_look(&off).unwrap(), None);
+    assert_eq!(store.next_look(&off, Errand::Speak).unwrap(), None);
     let poor = Plan {
         purse: Purse {
             money: 999,
@@ -429,7 +443,7 @@ fn looks_only_at_what_matters() {
         },
         ..plan()
     };
-    assert_eq!(store.next_look(&poor).unwrap(), None);
+    assert_eq!(store.next_look(&poor, Errand::Speak).unwrap(), None);
     let mut small = input(json!({"source": "subagent"}));
     small.agent = Some("a-1".to_owned());
     store.moment(Moment::Wake, small).unwrap();
@@ -438,11 +452,19 @@ fn looks_only_at_what_matters() {
     );
     small.agent = Some("a-1".to_owned());
     store.moment(Moment::After, small).unwrap();
-    assert_eq!(store.next_look(&Plan { since, ..plan() }).unwrap(), None);
+    assert_eq!(
+        store
+            .next_look(&Plan { since, ..plan() }, Errand::Speak)
+            .unwrap(),
+        None
+    );
 
     // Too late to be of help.
     fixture.pass(HOUR);
-    assert_eq!(fixture.store.next_look(&plan()).unwrap(), None);
+    assert_eq!(
+        fixture.store.next_look(&plan(), Errand::Speak).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -462,7 +484,10 @@ fn finishes_what_a_crash_has_left() {
     // It dies while it asks, and nobody asks again.
     fixture.reopen();
     fixture.store.settle_looks().unwrap();
-    assert_eq!(fixture.store.next_look(&plan()).unwrap(), None);
+    assert_eq!(
+        fixture.store.next_look(&plan(), Errand::Speak).unwrap(),
+        None
+    );
     assert_eq!(fixture.store.spending().unwrap().money, 1_000);
     // It dies with the answer in its hands.
     let answer = json!({"say": "Testler 5433 portunda.", "topic": "constraint", "about": [rule]});
@@ -499,7 +524,7 @@ fn waits_before_what_others_will_notice() {
     let other = thread::spawn(move || {
         let mut store = Store::open_with(folder, Box::new(move || now)).unwrap();
         for _ in 0..200 {
-            let now = store.next_look(&patient).unwrap();
+            let now = store.next_look(&patient, Errand::Speak).unwrap();
             if let Some(question) = now {
                 assert!(
                     question.text.contains("Bash: git push"),
@@ -557,4 +582,21 @@ fn waits_before_what_others_will_notice() {
     let mail = input(json!({"tool": "send_mail", "input": {"to": "b"}}));
     assert!(fixture.store.moment(Moment::Before, mail).unwrap().allow);
     assert!(started.elapsed() < Duration::from_millis(500));
+}
+
+#[test]
+fn has_nothing_to_say_once_the_turn_is_over() {
+    let mut fixture = Fixture::new();
+    let store = &mut fixture.store;
+    store
+        .add(&project(), Author::User, constraint("Yayın salı günü."))
+        .unwrap();
+    message(store, "Şunu düzelt");
+    let end = |store: &mut Store, data| store.moment(Moment::End, input(data)).unwrap();
+    end(store, json!({"source": "compact"}));
+    message(store, "Bunu da düzelt");
+    end(store, json!({"text": "İkisi de düzeldi."}));
+    assert_eq!(store.next_look(&plan(), Errand::Speak).unwrap(), None);
+    message(store, "Bir şey daha");
+    look(store);
 }

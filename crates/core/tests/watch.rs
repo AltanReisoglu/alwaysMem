@@ -4,7 +4,7 @@ mod common;
 
 use std::fs;
 
-use alwaysmem_core::{Began, Purse, Ref, Spending, Why};
+use alwaysmem_core::{Began, Problem, Purse, Ref, Spending, Why};
 use common::{Fixture, HOUR, project};
 use serde_json::json;
 
@@ -13,6 +13,13 @@ const PURSE: Purse = Purse {
     looks: 100,
 };
 const MINUTE: u64 = 60_000;
+
+fn no_login() -> Problem {
+    Problem {
+        text: "no login".to_owned(),
+        is_down: true,
+    }
+}
 
 fn begin(fixture: &mut Fixture, most: u64) -> Began {
     fixture
@@ -86,7 +93,7 @@ fn rests_longer_after_each_failure() {
         let began = go(&mut fixture, 10);
         fixture
             .store
-            .end_look(began, Some(0), Err("no login"))
+            .end_look(began, Some(0), Err(&no_login()))
             .unwrap();
         let resting = spending(&mut fixture);
         assert_eq!(resting.problem.as_deref(), Some("no login"));
@@ -111,7 +118,7 @@ fn ends_each_look_once() {
     let began = go(&mut fixture, 10);
     fixture
         .store
-        .end_look(began, Some(0), Err("no login"))
+        .end_look(began, Some(0), Err(&no_login()))
         .unwrap();
     assert!(
         fixture

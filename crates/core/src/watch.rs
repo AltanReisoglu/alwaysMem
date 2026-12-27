@@ -16,6 +16,7 @@ use crate::reflex::{self, Rule};
 use crate::speak::{self, Said};
 use crate::store::{Store, Writer};
 use crate::trace::Step;
+use crate::write;
 
 /// After a failure it waits this long, in milliseconds, and five times longer after each one that follows.
 const FIRST_WAIT: u64 = 60_000;
@@ -24,6 +25,10 @@ const LONGEST_WAIT: u64 = 3_600_000;
 const STALE: u64 = 2 * 60_000;
 /// One poll doesn't look at more runs than this.
 const MOST_RUNS: usize = 20;
+/// After so many steps it reads them, even if the turn goes on.
+const MANY_STEPS: usize = 40;
+/// So many times it tries to read the same steps.
+const MOST_TRIES: usize = 3;
 
 /// Why it looks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +44,21 @@ pub enum Why {
     Circle,
     /// The agent is about to do something that others will notice.
     Job,
+    /// The agent has ended its turn.
+    End,
+    /// The context of the agent is about to be cut.
+    Cut,
+    /// A long turn that goes on.
+    Many,
+}
+
+/// The two things that it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Errand {
+    /// It tells the first agent what that one overlooks. This has to be quick.
+    Speak,
+    /// It writes down what will be needed later.
+    Write,
 }
 
 impl Why {
@@ -49,6 +69,16 @@ impl Why {
             Why::Error => "error",
             Why::Circle => "circle",
             Why::Job => "job",
+            Why::End => "end",
+            Why::Cut => "cut",
+            Why::Many => "many",
+        }
+    }
+
+    pub fn errand(self) -> Errand {
+        match self {
+            Why::End | Why::Cut | Why::Many => Errand::Write,
+            _ => Errand::Speak,
         }
     }
 }
@@ -129,6 +159,10 @@ pub struct Plan {
     pub strong: Reader,
     /// Whether it tells the first agent what that one overlooks.
     pub speaks: bool,
+    /// Whether it writes down what will be needed later.
+    pub writes: bool,
+    /// Who does that.
+    pub writer: Strength,
     /// How long the first agent waits for it before work that others will notice, in milliseconds.
     pub patience: u64,
 }
@@ -151,6 +185,14 @@ pub struct Question {
     /// The JSON schema of the answer.
     pub schema: Value,
     pub text: String,
+}
+
+/// Why there is no answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    pub text: String,
+    /// It isn't about this question: no login, no connection, or a limit that is reached.
+    pub is_down: bool,
 }
 
 /// Whether the model may be asked.
@@ -190,27 +232,40 @@ impl Store {
         begin(&mut writer, context, why, model, most, purse, None, &[])
     }
 
-    /// Whether the agent has something in front of it that the second one should see. `None` if not, or if no model
-    /// may be asked now.
-    pub fn next_look(&mut self, plan: &Plan) -> Result<Option<Question>> {
-        if !plan.speaks {
+    /// Whether there is something to look at. `None` if not, or if no model may be asked now.
+    pub fn next_look(&mut self, plan: &Plan, errand: Errand) -> Result<Option<Question>> {
+        let is_on = match errand {
+            Errand::Speak => plan.speaks,
+            Errand::Write => plan.writes,
+        };
+        if !is_on {
             return Ok(None);
         }
         let now = self.now();
-        for (why, event, context) in self.read(|db| news(db, plan.since, now))? {
-            let run = context.run_number();
-            if self.passed.get(&run).is_some_and(|passed| *passed >= event) {
+        let found = self.read(|db| match errand {
+            Errand::Speak => to_speak_of(db, plan.since, now),
+            Errand::Write => to_write_down(db, plan.since),
+        })?;
+        for (why, event, context) in found {
+            let key = (errand, context.run_number());
+            if self.passed.get(&key).is_some_and(|passed| *passed >= event) {
                 continue;
             }
             let person = Listener::Person(context.person.clone());
             let question = self.listening(person, |store| {
-                speak::question(&mut store.write()?, plan, &context, why, event)
+                let mut writer = store.write()?;
+                match errand {
+                    Errand::Speak => speak::question(&mut writer, plan, &context, why, event),
+                    Errand::Write => write::question(&mut writer, plan, &context, why, event),
+                }
             })?;
-            if question.is_some() {
-                return Ok(question);
+            match question {
+                Asking::Go(question) => return Ok(Some(question)),
+                Asking::Nothing => {
+                    self.passed.insert(key, event);
+                }
+                Asking::NotNow => return Ok(None),
             }
-            // There is nothing to say about it, and there won't be later.
-            self.passed.insert(run, event);
         }
         Ok(None)
     }
@@ -220,7 +275,7 @@ impl Store {
         &mut self,
         question: &Question,
         spent: Option<u64>,
-        answer: std::result::Result<&Value, &str>,
+        answer: std::result::Result<&Value, &Problem>,
     ) -> Result<()> {
         self.end_look(question.began, spent, answer)?;
         if answer.is_ok() {
@@ -252,7 +307,7 @@ impl Store {
         let context = asked.as_ref().map(|body| body.context.clone());
         let context = context.unwrap_or_default();
         self.listening(Listener::Person(context.person.clone()), |store| {
-            let mut writer = store.write()?;
+            let writer = store.write()?;
             let (why, _) = open_look(writer.db(), began)?;
             let answer: Option<u64> = writer
                 .db()
@@ -262,13 +317,19 @@ impl Store {
                 Some(answer) => body_of(&writer, Ref::Event(answer))?,
                 None => None,
             };
+            drop(writer);
             let data = match (asked, answered) {
                 (Some(asked), Some(answered)) => {
                     let read = serde_json::from_value::<Vec<Ref>>(asked.data["read"].clone());
-                    speak::check(&writer, &answered.data["answer"], &read.unwrap_or_default())?
+                    let (answer, read) = (&answered.data["answer"], read.unwrap_or_default());
+                    match why.errand() {
+                        Errand::Speak => speak::check(&store.write()?, answer, &read)?,
+                        Errand::Write => write::take_in(store, &context, answer, read)?,
+                    }
                 }
                 _ => json!({}),
             };
+            let mut writer = store.write()?;
             let mut draft = Draft::new(Kind::Look, Author::Code)
                 .about(began)
                 .body(&context, &data);
@@ -288,7 +349,7 @@ impl Store {
         &mut self,
         began: Ref,
         spent: Option<u64>,
-        answer: std::result::Result<&Value, &str>,
+        answer: std::result::Result<&Value, &Problem>,
     ) -> Result<()> {
         let mut writer = self.write()?;
         let (why, most) = open_look(writer.db(), began)?;
@@ -298,7 +359,10 @@ impl Store {
         let (stage, data) = match answer {
             Ok(answer) => (Stage::Answered, json!({"answer": answer})),
             // Nothing will follow from it.
-            Err(problem) => (Stage::Done, json!({"failed": problem})),
+            Err(problem) => (
+                Stage::Done,
+                json!({"failed": problem.text, "is_down": problem.is_down}),
+            ),
         };
         let mut draft = Draft::new(Kind::Look, Author::Code)
             .about(began)
@@ -433,42 +497,76 @@ fn spending(db: &Connection, now: u64) -> Result<Spending> {
     Ok(spending)
 }
 
-/// What nobody has looked at yet: why, the event, and where it happened. The most urgent first.
-fn news(db: &Connection, since: u64, now: u64) -> Result<Vec<(Why, u64, Context)>> {
-    let mut statement = db.prepare_cached(
-        "SELECT news.run, why, news.event, project, session, agent, person FROM news JOIN event ON event.id = news.event
-         WHERE news.event > ?1 AND news.at >= ?2 ORDER BY why = 'job' DESC, news.event DESC LIMIT ?3",
-    )?;
+/// What came of trying to ask.
+pub(crate) enum Asking {
+    Go(Question),
+    /// There is nothing to ask, and there won't be anything later.
+    Nothing,
+    /// No model may be asked now.
+    NotNow,
+}
+
+type News = (Why, u64, Context);
+
+const NEWS: &str = "SELECT why, news.event, project, session, agent, person FROM news
+    JOIN event ON event.id = news.event";
+
+fn read_news(row: &rusqlite::Row) -> rusqlite::Result<(String, u64, Context)> {
+    let context = Context {
+        project: row.get(2)?,
+        session: row.get(3)?,
+        agent: row.get(4)?,
+        person: row.get(5)?,
+    };
+    Ok((row.get(0)?, row.get(1)?, context))
+}
+
+fn known((why, event, context): (String, u64, Context)) -> Option<News> {
+    let why = serde_json::from_value(Value::from(why)).ok()?;
+    Some((why, event, context))
+}
+
+/// What the first agent has in front of it and nobody has looked at yet, the most urgent first.
+fn to_speak_of(db: &Connection, since: u64, now: u64) -> Result<Vec<News>> {
+    let mut statement = db.prepare_cached(&format!(
+        "{NEWS} WHERE news.event > ?1 AND news.at >= ?2 AND why NOT IN ('end', 'cut', 'many')
+         ORDER BY why = 'job' DESC, news.event DESC LIMIT ?3"
+    ))?;
     let rows = statement.query_map(
         params![since, now.saturating_sub(STALE), MOST_RUNS],
-        |row| {
-            let context = Context {
-                project: row.get(3)?,
-                session: row.get(4)?,
-                agent: row.get(5)?,
-                person: row.get(6)?,
-            };
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get(2)?,
-                context,
-            ))
-        },
+        read_news,
     )?;
     let mut found = Vec::new();
     for row in rows {
-        let (run, why, event, context) = row?;
-        let Ok(why) = serde_json::from_value(Value::from(why)) else {
-            continue;
-        };
+        let Some(news) = known(row?) else { continue };
+        let run = news.2.run_number();
         // It could say nothing now, so there is no need to ask.
-        if why != Why::Job && (is_waiting(db, run)? || !reflex::may_speak(db, run)?) {
-            continue;
+        if news.0 == Why::Job || !is_waiting(db, run)? && reflex::may_speak(db, run)? {
+            found.push(news);
         }
-        found.push((why, event, context));
     }
     Ok(found)
+}
+
+/// Turns that nobody has read yet, the oldest first.
+fn to_write_down(db: &Connection, since: u64) -> Result<Vec<News>> {
+    let mut statement = db.prepare_cached(&format!(
+        "{NEWS} LEFT JOIN watched ON watched.run = news.run
+         WHERE news.event > max(?1, coalesce(wrote, 0)) AND why IN ('end', 'cut', 'many')
+         AND coalesce(tries, 0) < ?2 ORDER BY news.event LIMIT ?3"
+    ))?;
+    let rows = statement.query_map(params![since, MOST_TRIES, MOST_RUNS], read_news)?;
+    let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows.into_iter().filter_map(known).collect())
+}
+
+/// Up to where the steps of a run were read to write something down.
+pub(crate) fn written(db: &Connection, run: i64) -> Result<u64> {
+    Ok(db
+        .prepare_cached("SELECT wrote FROM watched WHERE run = ?1")?
+        .query_row([run], |row| row.get(0))
+        .optional()?
+        .unwrap_or(0))
 }
 
 fn is_waiting(db: &Connection, run: i64) -> Result<bool> {
@@ -550,11 +648,45 @@ pub(crate) fn notice(db: &Connection, event: &Envelope, body: &Body) -> Result<(
     let run = body.context.run_number();
     if event.kind == Kind::Wake {
         let is_small = body.data["source"] == "subagent";
-        db.prepare_cached("INSERT OR REPLACE INTO watched VALUES (?1, ?2, NULL, NULL)")?
-            .execute(params![run, is_small])?;
+        db.prepare_cached(
+            "INSERT INTO watched (run, is_small) VALUES (?1, ?2)
+             ON CONFLICT DO UPDATE SET is_small = excluded.is_small, asked = NULL, asked_at = NULL",
+        )?
+        .execute(params![run, is_small])?;
         // It was about what is no longer in the context.
         db.prepare_cached("DELETE FROM box WHERE run = ?1")?
             .execute([run])?;
+    }
+    if event.kind == Kind::End {
+        let why = match body.data["source"].as_str() {
+            Some("compact") => Why::Cut,
+            _ => Why::End,
+        };
+        // What got in the way before may be gone.
+        db.prepare_cached(
+            "INSERT INTO watched (run) VALUES (?1) ON CONFLICT DO UPDATE SET tries = 0",
+        )?
+        .execute([run])?;
+        if why == Why::End {
+            // The agent is done with what somebody would have spoken up about.
+            db.prepare_cached(
+                "DELETE FROM news WHERE run = ?1 AND why NOT IN ('end', 'cut', 'many')",
+            )?
+            .execute([run])?;
+        }
+        return tell_news(db, run, why, event);
+    }
+    let is_step = event.kind == Kind::After && event.by != Author::Code;
+    if is_step {
+        let steps: usize = db
+            .prepare_cached(
+                "INSERT INTO watched (run, steps) VALUES (?1, 1)
+                 ON CONFLICT DO UPDATE SET steps = steps + 1 RETURNING steps",
+            )?
+            .query_row([run], |row| row.get(0))?;
+        if steps >= MANY_STEPS {
+            tell_news(db, run, Why::Many, event)?;
+        }
     }
     let is_small: bool = db
         .prepare_cached("SELECT EXISTS (SELECT 1 FROM watched WHERE run = ?1 AND is_small)")?
@@ -574,7 +706,7 @@ pub(crate) fn notice(db: &Connection, event: &Envelope, body: &Body) -> Result<(
     let why = match event.kind {
         _ if circles => Why::Circle,
         Kind::Message if has_text() => Why::Message,
-        Kind::After if event.ok == Some(false) && event.by != Author::Code => Why::Error,
+        Kind::After if is_step && event.ok == Some(false) => Why::Error,
         _ => return Ok(()),
     };
     tell_news(db, run, why, event)
@@ -583,6 +715,34 @@ pub(crate) fn notice(db: &Connection, event: &Envelope, body: &Body) -> Result<(
 fn tell_news(db: &Connection, run: i64, why: Why, event: &Envelope) -> Result<()> {
     db.prepare_cached("INSERT OR REPLACE INTO news VALUES (?1, ?2, ?3, ?4)")?
         .execute(params![run, why.name(), event.id, event.at])?;
+    Ok(())
+}
+
+/// Notes up to where a run was read to write something down.
+fn have_read(db: &Connection, began: u64, is_answered: bool, is_down: bool) -> Result<()> {
+    let row: Option<(i64, u64, usize)> = db
+        .prepare_cached(
+            "SELECT look.run, until, tries FROM look JOIN watched ON watched.run = look.run WHERE began = ?1",
+        )?
+        .query_row([began], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+        .optional()?;
+    let Some((run, until, tries)) = row else {
+        return Ok(());
+    };
+    if is_down {
+        // It says nothing about these steps, so it is no try.
+        db.prepare_cached("UPDATE watched SET tries = max(tries - 1, 0) WHERE run = ?1")?
+            .execute([run])?;
+    } else if is_answered || tries >= MOST_TRIES {
+        db.prepare_cached(
+            "UPDATE watched SET wrote = max(wrote, ?2), tries = 0, steps = ?3 WHERE run = ?1",
+        )?
+        .execute(params![run, until, reflex::steps_since(db, run, until)?])?;
+        db.prepare_cached(
+            "DELETE FROM news WHERE run = ?1 AND event <= ?2 AND why IN ('end', 'cut', 'many')",
+        )?
+        .execute(params![run, until])?;
+    }
     Ok(())
 }
 
@@ -599,7 +759,7 @@ pub(crate) fn apply(
             if let (Some(run), Some(body)) = (run, body) {
                 tell_news(db, run, look.why, event)?;
                 db.prepare_cached(
-                    "INSERT INTO watched VALUES (?1, FALSE, ?2, ?3)
+                    "INSERT INTO watched (run, asked, asked_at) VALUES (?1, ?2, ?3)
                      ON CONFLICT DO UPDATE SET asked = excluded.asked, asked_at = excluded.asked_at",
                 )?
                 .execute(params![run, reflex::number_of(&body.data), event.id])?;
@@ -619,9 +779,17 @@ pub(crate) fn apply(
                 run.filter(|_| look.until.is_some()),
                 look.until,
             ])?;
-            // Nobody will look a second time, not even if this look comes to nothing.
-            db.prepare_cached("DELETE FROM news WHERE run = ?1 AND event <= ?2")?
-                .execute(params![run, look.until])?;
+            match look.why.errand() {
+                // Nobody will look a second time, not even if this look comes to nothing.
+                Errand::Speak => db.prepare_cached(
+                    "DELETE FROM news WHERE run = ?1 AND event <= ?2 AND why NOT IN ('end', 'cut', 'many')",
+                )?
+                .execute(params![run, look.until])?,
+                // It counts as a try until there is an answer.
+                Errand::Write => db
+                    .prepare_cached("UPDATE watched SET tries = tries + 1 WHERE run = ?1")?
+                    .execute([run])?,
+            };
         }
         (_, Some(Ref::Event(began))) if event.ok.is_some() => {
             let failed = (event.ok == Some(false))
@@ -637,6 +805,10 @@ pub(crate) fn apply(
                 event.id,
                 failed
             ])?;
+            if look.why.errand() == Errand::Write {
+                let is_down = body.is_some_and(|body| body.data["is_down"] == true);
+                have_read(db, began, failed.is_none(), is_down)?;
+            }
         }
         (_, Some(Ref::Event(began))) => {
             db.prepare_cached("UPDATE look SET stage = ?2 WHERE began = ?1")?

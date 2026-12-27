@@ -216,6 +216,16 @@ impl Store {
         task: Option<Ref>,
         change: TaskChange,
     ) -> Result<StoredTask> {
+        self.change_task_by(Author::Agent, context, task, change)
+    }
+
+    pub(crate) fn change_task_by(
+        &mut self,
+        by: Author,
+        context: &Context,
+        task: Option<Ref>,
+        change: TaskChange,
+    ) -> Result<StoredTask> {
         let mut writer = self.write()?;
         let (id, mut now, context) = match task {
             Some(id) => {
@@ -244,7 +254,7 @@ impl Store {
             .iter()
             .filter_map(|item| item.source)
             .chain(change.tried.iter().filter_map(|attempt| attempt.source));
-        let draft = Draft::new(Kind::Task, Author::Agent)
+        let draft = Draft::new(Kind::Task, by)
             .about(id)
             .links(LinkKind::Source, sources)
             .body(&context, &change);

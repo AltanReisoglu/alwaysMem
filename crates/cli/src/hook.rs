@@ -119,6 +119,11 @@ fn try_answer(
                 Moment::After
             }
         }
+        // The context is about to be cut. What was in it is worth writing down before.
+        "PreCompact" => {
+            input.source = Some("compact".to_owned());
+            Moment::End
+        }
         "Stop" | "SubagentStop" => {
             input.text = event.last_assistant_message;
             Moment::End

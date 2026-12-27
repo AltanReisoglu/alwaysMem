@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::clock::{day, local};
-use crate::doubts::doubts;
+use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Author, Context, Kind, Ref};
 use crate::grounds::Grounds;
@@ -19,7 +19,7 @@ use crate::reflex::{self, Finding, Rule};
 use crate::store::Writer;
 use crate::tasks;
 use crate::trace::{Recorded, brief, cut, repeats};
-use crate::watch::{self, Began, Plan, Question, Strength, Why};
+use crate::watch::{self, Asking, Began, Plan, Question, Strength, Why};
 use crate::{compile, packet, search};
 
 /// Who is asked while the first agent waits.
@@ -117,7 +117,7 @@ pub(crate) struct Material {
 }
 
 impl Material {
-    fn section(&mut self, title: &str, lines: Vec<(Option<Ref>, String)>) {
+    pub fn section(&mut self, title: &str, lines: Vec<(Option<Ref>, String)>) {
         if lines.is_empty() {
             return;
         }
@@ -130,7 +130,7 @@ impl Material {
     }
 }
 
-fn note_line(note: &Note) -> (Option<Ref>, String) {
+pub(crate) fn note_line(note: &Note) -> (Option<Ref>, String) {
     let by = match note.by {
         Author::User => "the user",
         _ => "an agent",
@@ -150,7 +150,7 @@ fn note_line(note: &Note) -> (Option<Ref>, String) {
 }
 
 /// A step for a model to read.
-pub(crate) fn step_line(step: &Recorded, room: usize) -> (Option<Ref>, String) {
+fn step_line(step: &Recorded, room: usize) -> (Option<Ref>, String) {
     // What somebody said is worth more than what a tool printed.
     let room = match step.kind {
         Kind::Message | Kind::End => 4 * room,
@@ -202,8 +202,8 @@ pub(crate) fn material(
     let mut others = notes::search_notes(db, &query, scope, 2 * MOST_NOTES)?;
     others.retain(|note| note.kind != NoteKind::Constraint);
     others.truncate(MOST_NOTES);
-    crate::doubts::mark(db, &mut constraints)?;
-    crate::doubts::mark(db, &mut others)?;
+    mark(db, &mut constraints)?;
+    mark(db, &mut others)?;
     let mut open = tasks::open(db, scope)?;
     open.truncate(MOST_TASKS);
     let mut owed = obligations::all(db, scope, true)?;
@@ -300,9 +300,9 @@ pub(crate) fn question(
     context: &Context,
     why: Why,
     event: u64,
-) -> Result<Option<Question>> {
+) -> Result<Asking> {
     let Some(mut material) = material(writer, context, why, u64::MAX)? else {
-        return Ok(None);
+        return Ok(Asking::Nothing);
     };
     if why == Why::Job
         && let Some(step) = watch::body_of(writer, Ref::Event(event))?
@@ -333,14 +333,14 @@ pub(crate) fn question(
         &material.read,
     )?;
     Ok(match began {
-        Began::Go(began) => Some(Question {
+        Began::Go(began) => Asking::Go(Question {
             began,
             strength,
             system: SYSTEM,
             schema: schema(),
             text: material.text,
         }),
-        _ => None,
+        _ => Asking::NotNow,
     })
 }
 

@@ -27,6 +27,11 @@ impl Error {
         Err(Error::Invalid(text.into()))
     }
 
+    /// Whether it only says no to what was asked, and all is well otherwise.
+    pub(crate) fn is_refusal(&self) -> bool {
+        !matches!(self, Error::Io(_) | Error::View(_) | Error::Format(_))
+    }
+
     /// Whether the view is broken, which costs nothing, since the log can build a new one.
     pub(crate) fn is_broken_view(&self) -> bool {
         use rusqlite::ErrorCode::{DatabaseCorrupt, NotADatabase};

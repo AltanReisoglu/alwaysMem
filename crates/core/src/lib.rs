@@ -32,6 +32,7 @@ mod tasks;
 mod trace;
 mod view;
 mod watch;
+mod write;
 
 pub use agent::{Answer, Input, Moment};
 pub use compile::Hints;
@@ -39,7 +40,7 @@ pub use effect::{Count, Effect, STEPS_AFTER};
 pub use erase::{ErasePlan, EraseRequest};
 pub use error::{Error, Result};
 pub use event::{Author, Context, Kind, Ref};
-pub use notes::{Added, MAX_TEXT_BYTES, NewNote, Note, NoteKind, Scope};
+pub use notes::{Added, MAX_TEXT_BYTES, NewNote, Note, NoteKind, Proposal, Scope};
 pub use obligations::{
     Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,
 };
@@ -50,4 +51,6 @@ pub use rules::Preference;
 pub use store::{MEMORY_VERSION, Store};
 pub use tasks::{Attempt, Closed, Item, Outcome, Status, StoredTask, Task, TaskChange};
 pub use trace::{Recorded, Step};
-pub use watch::{Began, Look, Plan, Purse, Question, Reader, Spending, Stage, Strength, Why};
+pub use watch::{
+    Began, Errand, Look, Plan, Problem, Purse, Question, Reader, Spending, Stage, Strength, Why,
+};

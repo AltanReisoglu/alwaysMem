@@ -9,6 +9,7 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use alwaysmem_core::Problem;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -94,7 +95,7 @@ impl Model {
         let limit = Duration::from_secs(self.most_seconds);
         match run(&command, folder, input, limit) {
             Ok(output) => read(&output),
-            Err(problem) => Asked::failed(problem),
+            Err(problem) => Asked::failed(problem.text, problem.is_down),
         }
     }
 }
@@ -102,18 +103,28 @@ impl Model {
 /// What came of a call.
 #[derive(Debug, PartialEq)]
 pub struct Asked {
-    pub answer: Result<Value, String>,
+    pub answer: Result<Value, Problem>,
     /// In millionths of a dollar, if the command says so.
     pub spent: Option<u64>,
 }
 
 impl Asked {
-    fn failed(problem: impl Into<String>) -> Asked {
+    fn failed(problem: impl Into<String>, is_down: bool) -> Asked {
         let problem: String = problem.into();
         Asked {
-            answer: Err(problem.chars().take(MOST_CHARACTERS_OF_A_PROBLEM).collect()),
+            answer: Err(Problem {
+                text: problem.chars().take(MOST_CHARACTERS_OF_A_PROBLEM).collect(),
+                is_down,
+            }),
             spent: None,
         }
+    }
+}
+
+fn down(text: impl Into<String>) -> Problem {
+    Problem {
+        text: text.into(),
+        is_down: true,
     }
 }
 
@@ -128,9 +139,9 @@ fn run(
     folder: &Path,
     input: String,
     limit: Duration,
-) -> Result<String, String> {
+) -> Result<String, Problem> {
     let Some((program, arguments)) = command.split_first() else {
-        return Err("no command is set for the model".to_owned());
+        return Err(down("no command is set for the model"));
     };
     let mut child = Command::new(program)
         .args(arguments)
@@ -142,7 +153,7 @@ fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("{program} can't be started: {error}"))?;
+        .map_err(|error| down(format!("{program} can't be started: {error}")))?;
     let mut stdin = child.stdin.take().expect("it is piped");
     // It may not read all of it, and that is its own business.
     thread::spawn(move || _ = stdin.write_all(input.as_bytes()));
@@ -160,9 +171,12 @@ fn run(
                     .status();
                 _ = child.kill();
                 _ = child.wait();
-                return Err(format!("no answer within {} seconds", limit.as_secs()));
+                return Err(Problem {
+                    text: format!("no answer within {} seconds", limit.as_secs()),
+                    is_down: false,
+                });
             }
-            Err(error) => return Err(error.to_string()),
+            Err(error) => return Err(down(error.to_string())),
         }
     };
     // Something that it started may still hold on to its output.
@@ -176,7 +190,7 @@ fn run(
         .into_iter()
         .find(|text| !text.is_empty())
         .unwrap_or("it said nothing");
-    Err(format!("{program} ended with {status}: {said}"))
+    Err(down(format!("{program} ended with {status}: {said}")))
 }
 
 fn collect(from: impl Read + Send + 'static) -> mpsc::Receiver<String> {
@@ -197,7 +211,7 @@ fn is_answer(output: &str) -> bool {
 /// Takes the answer out of what Claude Code prints. Anything else has to be the answer itself.
 fn read(output: &str) -> Asked {
     let Some(value) = json(output) else {
-        return Asked::failed(format!("the answer is no JSON: {}", output.trim()));
+        return Asked::failed(format!("the answer is no JSON: {}", output.trim()), false);
     };
     if !value["is_error"].is_boolean() {
         return Asked {
@@ -209,7 +223,7 @@ fn read(output: &str) -> Asked {
     let text = value["result"].as_str().unwrap_or_default();
     let asked = if value["is_error"] == true {
         let kind = value["subtype"].as_str().unwrap_or("error");
-        Asked::failed(format!("{kind}: {text}"))
+        Asked::failed(format!("{kind}: {text}"), true)
     } else if value["structured_output"].is_object() {
         Asked {
             answer: Ok(value["structured_output"].clone()),
@@ -221,7 +235,7 @@ fn read(output: &str) -> Asked {
             spent: None,
         }
     } else {
-        Asked::failed(format!("the answer is no JSON: {text}"))
+        Asked::failed(format!("the answer is no JSON: {text}"), false)
     };
     Asked { spent, ..asked }
 }
@@ -313,10 +327,9 @@ mod tests {
         let limit = claude(
             json!({"is_error": true, "subtype": "success", "total_cost_usd": 0, "result": "You've hit your limit"}),
         );
-        assert_eq!(
-            limit.answer,
-            Err("success: You've hit your limit".to_owned())
-        );
+        let problem = limit.answer.unwrap_err();
+        assert_eq!(problem.text, "success: You've hit your limit");
+        assert!(problem.is_down);
         assert_eq!(limit.spent, Some(0));
         let refused =
             claude(json!({"is_error": false, "total_cost_usd": 0.2, "result": "I won't"}));
@@ -336,7 +349,7 @@ mod tests {
             ("sleep 9 & echo oops; exit 1", "ended with"),
         ] {
             let started = Instant::now();
-            let problem = ask(&shell(script)).answer.unwrap_err();
+            let problem = ask(&shell(script)).answer.unwrap_err().text;
             assert!(problem.contains(said), "{script}: {problem}");
             assert!(started.elapsed() < Duration::from_secs(5), "{script}");
         }
@@ -348,6 +361,7 @@ mod tests {
             ask(&missing)
                 .answer
                 .unwrap_err()
+                .text
                 .contains("can't be started")
         );
     }

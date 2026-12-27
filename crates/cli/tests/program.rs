@@ -815,6 +815,7 @@ fn watch_with(data: &Path, project: &Path, script: &str) {
         settings[model]["most_usd"] = json!(0.01);
         settings[model]["most_seconds"] = json!(3);
     }
+    settings["notes"] = json!(false);
     settings["idle_minutes"] = json!(0.02);
     settings["patience_seconds"] = json!(3);
     std::fs::write(&file, settings.to_string()).unwrap();
@@ -951,4 +952,40 @@ fn goes_on_whatever_the_model_does() {
             scope.spawn(move || goes_on(script));
         }
     });
+}
+
+#[test]
+fn writes_down_what_a_turn_has_shown() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    let answer = r#"{"notes": [{"text": "Testler 5433 portunda.", "kind": "fact", "sources": ["k-1"]}], "task": {}}"#;
+    watch_with(
+        data,
+        project,
+        &format!("cat > $DATA/asked; echo '{answer}'"),
+    );
+    let file = data.join("watcher.json");
+    let settings = std::fs::read_to_string(&file).unwrap();
+    let settings = settings.replace("\"notes\":false", "\"notes\":true");
+    std::fs::write(&file, settings.replace("\"hints\":true", "\"hints\":false")).unwrap();
+    let prompt = "Testleri 5433 portuna aldım";
+    hook(data, project, "UserPromptSubmit", json!({"prompt": prompt}));
+    // The context is cut before the turn ends.
+    hook(data, project, "PreCompact", json!({"trigger": "auto"}));
+    let notes = || run(data, project, &["list"]).unwrap();
+    until("it writes", || notes().contains("Testler 5433 portunda."));
+    let asked = std::fs::read_to_string(data.join("asked")).unwrap();
+    assert!(asked.contains(prompt), "{asked}");
+
+    // Without a process in the background, the same happens on request.
+    let settings = std::fs::read_to_string(&file).unwrap();
+    until("it leaves", || {
+        let status = run(data, project, &["watch", "status"]).unwrap();
+        status.contains("starts with the next step")
+    });
+    std::fs::write(&file, settings.replace("5433 portunda", "5434 portunda")).unwrap();
+    assert_eq!(
+        run(data, project, &["watch", "now"]).unwrap(),
+        "looked 0 times\n"
+    );
 }

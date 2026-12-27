@@ -300,7 +300,7 @@ fn remember_value(db: &Connection, run: &str, value: &str, from: Option<u64>) ->
     Ok(())
 }
 
-fn file(project: Option<&str>, path: &str) -> String {
+pub(crate) fn file(project: Option<&str>, path: &str) -> String {
     match project {
         Some(project) if !path.starts_with('/') && project.starts_with('/') => {
             format!("file:{project}/{}", path.trim_start_matches("./"))
