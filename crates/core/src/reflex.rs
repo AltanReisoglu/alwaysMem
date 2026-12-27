@@ -16,6 +16,7 @@ use crate::command;
 use crate::error::Result;
 use crate::event::{Author, Body, Envelope, Kind, Ref};
 use crate::preferences::fnv;
+use crate::rules::ASKED;
 use crate::speak::Said;
 use crate::trace::collect;
 
@@ -840,6 +841,11 @@ pub(crate) fn apply(
                 Act::ended(data, started.clone()).step,
                 keys.join(" "),
             ])?;
+    }
+    let asked = data[ASKED].as_array().into_iter().flatten();
+    for key in asked.filter_map(Value::as_str) {
+        db.prepare_cached("INSERT OR REPLACE INTO hinted VALUES (?1, ?2, ?3, 1)")?
+            .execute(params![run, key, event.id])?;
     }
     let insert = "INSERT INTO timeline VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
     let plain = |kind: What, step: i64| -> Result<()> {

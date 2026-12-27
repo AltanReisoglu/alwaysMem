@@ -11,20 +11,23 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::clock::timestamp;
+use crate::clock::{local, timestamp};
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::notes::Scope;
 use crate::ontology::LinkKind;
 use crate::store::{Store, Writer};
 
-use crate::{command, people, redact, view};
+use crate::trace::{Step, cut};
+use crate::{command, people, redact, reflex, view};
 
 /// A shorter pattern would stop steps that it wasn't meant for.
 const LEAST_PATTERN: usize = 8;
 /// Before that, a job without a result may just be running still.
 const PATIENCE: u64 = 10 * 60 * 1000;
 const MOST_DAYS_BACK: usize = 4000;
+/// So many characters of what is owed are told where a step looks like it.
+const MOST_TOLD: usize = 120;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -105,7 +108,7 @@ pub struct NewObligation {
     /// The key of a job. The same key never starts twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// A piece of the command that does it, such as `gh pr create`. A step that runs this counts as the job.
+    /// A piece of the command that does it and that nothing else has, such as `gh pr create`. A step that runs this counts as the job. Leave it out if other steps look the same, as `./send.sh ali` is there in every message to Ali. Then `begin` the key right before you do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -515,14 +518,110 @@ pub(crate) fn check_owner(db: &Connection, key: &str) -> Result<()> {
     }
 }
 
-/// The key of the job that a step does, going by its input, and whether that is one of somebody else. A job must not
-/// happen twice, whoever asks for it.
-pub(crate) fn key_for(
+/// What a step does, going by its input.
+pub(crate) enum Guess {
+    Nothing,
+    /// It is this job, or was it already. It must not happen twice, whoever asks for it, so it can be one of somebody
+    /// else.
+    Job {
+        key: String,
+        is_foreign: bool,
+    },
+    /// It has a piece in common with these, but another step did them, or their time hasn't come. If the step was
+    /// taken for one that is still to come, that would never happen.
+    Like(Vec<Lookalike>),
+}
+
+pub(crate) struct Lookalike {
+    /// Under this the agent hears of it once.
+    pub about: String,
+    pub text: String,
+}
+
+/// `number` is the one of the step, as in `reflex::number_of`.
+pub(crate) fn guess(
     db: &Connection,
     project: Option<&str>,
     input: &Value,
+    number: impl FnOnce() -> i64,
     now: u64,
-) -> Result<Option<(String, bool)>> {
+) -> Result<Guess> {
+    let ids = matching(db, project, input)?;
+    if ids.is_empty() {
+        return Ok(Guess::Nothing);
+    }
+    let number = number();
+    let mut like = Vec::new();
+    for id in ids {
+        // A schedule whose first time hasn't come has no key yet, and stops nothing.
+        let Ok((key, _, _)) = resolve(db, project, &id.to_string(), now) else {
+            continue;
+        };
+        let owed = one(db, id)?;
+        let is_foreign = people::is_kept(db, id)?;
+        let job = heard_job(db, project, &key)?;
+        let text = match (&job, &owed.what.due) {
+            (Some(job), _) if job.state == JobState::Done => {
+                if did(db, project, &key)? == Some(number) {
+                    return Ok(Guess::Job { key, is_foreign });
+                }
+                match is_foreign {
+                    true => format!(
+                        "- something that somebody else asked for, which was done at {}",
+                        local(job.at)
+                    ),
+                    false => format!(
+                        "- {:?} (key {key:?}), which was done at {}",
+                        cut(&owed.what.what, MOST_TOLD),
+                        local(job.at)
+                    ),
+                }
+            }
+            (
+                None
+                | Some(Job {
+                    state: JobState::NotDone,
+                    ..
+                }),
+                Some(due),
+            ) if read_time(due)?.as_millisecond() > now as i64 => match is_foreign {
+                true => "- something that somebody else asked for, which isn't due yet".to_owned(),
+                false => format!(
+                    "- {:?} (key {key:?}), which isn't due before {}",
+                    cut(&owed.what.what, MOST_TOLD),
+                    local(read_time(due)?.as_millisecond().max(0) as u64)
+                ),
+            },
+            _ => return Ok(Guess::Job { key, is_foreign }),
+        };
+        let state = match job {
+            Some(job) => job.state.name(),
+            None => "early",
+        };
+        // The key itself can be about somebody else.
+        let time = key.strip_prefix(&id.to_string()).unwrap_or_default();
+        like.push(Lookalike {
+            about: format!("{id}{time}:{state}"),
+            text,
+        });
+    }
+    Ok(match like.is_empty() {
+        true => Guess::Nothing,
+        false => Guess::Like(like),
+    })
+}
+
+/// The number of the step that did a job, if it was a step.
+fn did(db: &Connection, project: Option<&str>, key: &str) -> Result<Option<i64>> {
+    Ok(db
+        .prepare_cached("SELECT step FROM job WHERE project = ?1 AND key = ?2")?
+        .query_row([project.unwrap_or(""), key], |row| row.get(0))
+        .optional()?
+        .flatten())
+}
+
+/// What is owed whose pattern is in this input, first what is still open.
+fn matching(db: &Connection, project: Option<&str>, input: &Value) -> Result<Vec<Ref>> {
     let patterns: Vec<(u64, String)> = db
         .prepare_cached(
             "SELECT id, matches FROM obligation WHERE matches IS NOT NULL AND project IS ?1
@@ -530,17 +629,11 @@ pub(crate) fn key_for(
         )?
         .query_map(params![project], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for (id, pattern) in patterns {
-        if !command::does(input, &pattern) {
-            continue;
-        }
-        // A schedule whose first time hasn't come has no key yet, and stops nothing.
-        let id = Ref::Obligation(id);
-        if let Ok((key, _, _)) = resolve(db, project, &id.to_string(), now) {
-            return Ok(Some((key, people::is_kept(db, id)?)));
-        }
-    }
-    Ok(None)
+    Ok(patterns
+        .into_iter()
+        .filter(|(_, pattern)| command::does(input, pattern))
+        .map(|(id, _)| Ref::Obligation(id))
+        .collect())
 }
 
 /// Whether a job may begin. This doesn't take the key yet: a step or a job event does.
@@ -562,6 +655,30 @@ pub(crate) fn is_announced(db: &Connection, job: &Job) -> Result<bool> {
             "SELECT count(*) FROM job JOIN event ON event.id = job.event
              WHERE job.project = ?1 AND job.key = ?2 AND job.state = 'planned'
              AND event.kind = 'job' AND event.author = 'agent' AND NOT EXISTS (
+                 SELECT 1 FROM event AS later
+                 WHERE later.kind = 'wake' AND later.id > job.event AND later.project IS event.project)",
+        )?
+        .query_row([job.project.as_deref().unwrap_or(""), &job.key], |row| {
+            row.get(0)
+        })?)
+}
+
+/// Whether the step that this job hangs on was only taken for it.
+pub(crate) fn hangs_on_a_guess(db: &Connection, project: Option<&str>, key: &str) -> Result<bool> {
+    Ok(db
+        .prepare_cached("SELECT guessed FROM job WHERE project = ?1 AND key = ?2")?
+        .query_row([project.unwrap_or(""), key], |row| row.get(0))
+        .optional()?
+        .unwrap_or(false))
+}
+
+/// Whether alwaysmem only took a step for this job, going by its input, and the agent hasn't woken up since. Then it
+/// still knows better.
+fn is_guessed(db: &Connection, job: &Job) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*) FROM job JOIN event ON event.id = job.event
+             WHERE job.project = ?1 AND job.key = ?2 AND job.guessed AND NOT EXISTS (
                  SELECT 1 FROM event AS later
                  WHERE later.kind = 'wake' AND later.id > job.event AND later.project IS event.project)",
         )?
@@ -614,7 +731,11 @@ fn finish(
     let Some(before) = job(writer.db(), project.as_deref(), &key)? else {
         return Error::invalid(format!("no job began with the key {key:?}"));
     };
-    if before.state == JobState::Done && state != JobState::Done && by != Author::User {
+    if before.state == JobState::Done
+        && state != JobState::Done
+        && by != Author::User
+        && !is_guessed(writer.db(), &before)?
+    {
         return Error::invalid(format!(
             "{key:?} is done already. Only the user can open it again, with `alwaysmem job {key} not-done`"
         ));
@@ -881,7 +1002,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
             };
             let state = JobState::read(state);
             let what = data["what"].as_str();
-            set_job(db, event, &body.context, key, owner, state, what)?;
+            set_job(db, event, &body.context, key, owner, state, what, None)?;
         }
         _ => {}
     }
@@ -889,6 +1010,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
 }
 
 /// The job belongs to whoever its obligation belongs to, and else to whoever asked for it first.
+#[expect(clippy::too_many_arguments)]
 fn set_job(
     db: &Connection,
     event: &Envelope,
@@ -897,12 +1019,17 @@ fn set_job(
     owner: Option<Ref>,
     state: JobState,
     what: Option<&str>,
+    step: Option<&Step>,
 ) -> Result<()> {
+    let number = step.filter(|step| !step.input.is_null()).map(|step| {
+        reflex::number_of(&serde_json::to_value(step).expect("a step is strings and JSON"))
+    });
     db.prepare_cached(
-        "INSERT INTO job (project, key, state, at, event, what, person) VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+        "INSERT INTO job (project, key, state, at, event, what, step, guessed, person)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?9, ?10,
          CASE WHEN ?7 IS NULL THEN ?8 ELSE (SELECT person FROM obligation WHERE id = ?7) END)
          ON CONFLICT DO UPDATE SET state = excluded.state, at = excluded.at, event = excluded.event,
-         what = coalesce(excluded.what, what)",
+         what = coalesce(excluded.what, what), step = coalesce(excluded.step, step), guessed = excluded.guessed",
     )?
     .execute(params![
         context.project.as_deref().unwrap_or(""),
@@ -916,6 +1043,8 @@ fn set_job(
             _ => None,
         },
         context.person,
+        number,
+        step.is_some_and(|step| step.is_guess),
     ])?;
     if let Some(Ref::Obligation(id)) = owner {
         // A job is settled with its key. A schedule goes on.
@@ -934,7 +1063,7 @@ pub(crate) fn settle(
     event: &Envelope,
     context: &Context,
     key: &str,
-    what: Option<&str>,
+    step: &Step,
 ) -> Result<()> {
     let project = context.project.as_deref();
     let Ok((key, owner, project)) = resolve(db, project, key, event.at) else {
@@ -960,9 +1089,9 @@ pub(crate) fn settle(
     let what = if known.is_some() || owner.is_some() {
         None
     } else {
-        what
+        step.tool.as_deref()
     };
-    set_job(db, event, &context, &key, owner, state, what)
+    set_job(db, event, &context, &key, owner, state, what, Some(step))
 }
 
 #[cfg(test)]

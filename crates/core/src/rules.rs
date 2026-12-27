@@ -14,6 +14,7 @@ use crate::doubts::{doubts, mark};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Ref};
 use crate::notes::{self, Note};
+use crate::obligations::Lookalike;
 use crate::preferences::hash;
 use crate::redact;
 use crate::reflex::{Hint, Rule, STEPS_BETWEEN, steps_since};
@@ -96,7 +97,7 @@ fn fits(step: &Step, when: &str) -> bool {
 }
 
 /// Whether the agent has heard it a short while ago.
-fn is_fresh(db: &Connection, run: i64, key: &str, now: u64) -> Result<bool> {
+pub(crate) fn is_fresh(db: &Connection, run: i64, key: &str, now: u64) -> Result<bool> {
     let told: Option<(u64, u64)> = db
         .prepare_cached(
             "SELECT event, at FROM hinted JOIN event ON event.id = hinted.event WHERE hinted.run = ?1 AND key = ?2",
@@ -178,6 +179,35 @@ fn has_just_read(db: &Connection, context: &Context, rule: &Reminder) -> Result<
         Some(event) => Ok(steps_since(db, context.run_number(), event)? < STEPS_BETWEEN),
         None => Ok(false),
     }
+}
+
+/// Where the text of a stopped step keeps what the agent was asked about.
+pub(crate) const ASKED: &str = "asked_about";
+
+/// Stops a step once that looks like jobs which it may not be. Gives what to say, and what it is about.
+pub(crate) fn ask(
+    writer: &Writer,
+    run: i64,
+    like: Vec<Lookalike>,
+) -> Result<Option<(String, Vec<String>)>> {
+    let mut texts = Vec::new();
+    let mut asked = Vec::new();
+    for Lookalike { about, text } in like {
+        let key = format!("{}:{about}", Rule::Constraint.name());
+        if texts.len() < MOST_RULES && !is_fresh(writer.db(), run, &key, writer.now())? {
+            texts.push(text);
+            asked.push(key);
+        }
+    }
+    Ok((!texts.is_empty()).then(|| {
+        let text = format!(
+            "alwaysmem stopped this step once, because it looks like what does this:\n{}\nIf the step is something \
+             else, run it again as it is. It will go through and count for none of them. What was done must not be \
+             done twice. To do now what isn't due yet, `begin` its key first.",
+            texts.join("\n")
+        );
+        (text, asked)
+    }))
 }
 
 impl Writer<'_> {

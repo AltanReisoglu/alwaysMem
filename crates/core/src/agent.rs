@@ -12,11 +12,12 @@ use crate::command;
 use crate::compile::{MOST_NOTES, show};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Draft, Kind, Ref};
-use crate::obligations::{self, Begin};
+use crate::obligations::{self, Begin, Guess};
 use crate::people::{self, Listener};
 use crate::reflex::{self, Act, Finding, Hint, Outcome};
+use crate::rules::{self, ASKED};
 use crate::speak::{self, PREFERENCES};
-use crate::store::Store;
+use crate::store::{Store, Writer};
 use crate::trace::{self, Step};
 use crate::watch;
 
@@ -115,6 +116,7 @@ impl Store {
             source: input.source,
             harmless: input.harmless,
             is_foreign: false,
+            is_guess: false,
         };
         let mut answer = Answer {
             context: String::new(),
@@ -182,16 +184,22 @@ impl Store {
                 let mut writer = self.write()?;
                 let mut held = None;
                 let project = context.project.as_deref();
+                let mut doubt = None;
                 if let Some(key) = &step.key {
                     obligations::check_owner(writer.db(), key)?;
-                } else if !input.harmless
-                    && let Some((key, is_foreign)) =
-                        obligations::key_for(writer.db(), project, &step.input, writer.now())?
-                {
-                    step.key = Some(key);
-                    step.is_foreign = is_foreign;
+                } else {
+                    match guess(&writer, &context, &step)? {
+                        Guess::Nothing => {}
+                        Guess::Job { key, is_foreign } => {
+                            step.key = Some(key);
+                            step.is_foreign = is_foreign;
+                            step.is_guess = true;
+                        }
+                        Guess::Like(like) => doubt = rules::ask(&writer, run, like)?,
+                    }
                 }
                 let stopped = match &step.key {
+                    None if doubt.is_some() => doubt.as_ref().map(|(text, _)| text.clone()),
                     Some(key) => match obligations::check(&writer, project, key)? {
                         Begin::Go(key) => {
                             step.key = Some(key);
@@ -257,12 +265,16 @@ impl Store {
                 if stopped.is_some() || rules.is_some() {
                     // It never ran, so it can't settle the job.
                     step.key = None;
+                    step.is_guess = false;
                     step.text = stopped
                         .as_ref()
                         .map(|reason| format!("stopped: {reason}"))
                         .or(Some("stopped once, to repeat a rule".to_owned()));
                     let mut draft = Draft::new(Kind::After, Author::Code).body(&context, &step);
                     draft.ok = Some(false);
+                    if let (Some((_, asked)), Some(body)) = (doubt, &mut draft.body) {
+                        body.data[ASKED] = asked.into();
+                    }
                     answer.allow = false;
                     answer.reason = stopped;
                     if let Some(rules) = rules {
@@ -292,20 +304,20 @@ impl Store {
                 let started = trace::open_step(writer.db(), &context.run(), &step)?;
                 let (job, act) = started.map_or((None, None), |started| (started.job, started.act));
                 if let (Some(key), None) = (&job, &step.key) {
-                    let known =
-                        obligations::heard_job(writer.db(), context.project.as_deref(), key)?;
+                    let project = context.project.as_deref();
+                    let known = obligations::heard_job(writer.db(), project, key)?;
                     step.is_foreign = known.is_some_and(|job| job.is_foreign);
+                    step.is_guess = obligations::hangs_on_a_guess(writer.db(), project, key)?;
                 }
                 if step.is_foreign {
                     answer.context = "alwaysmem took this step for a job that somebody else asked for, and that \
                                       must not happen twice. If the step did something else, tell the owner of this \
                                       memory."
                         .to_owned();
-                } else if let (Some(key), None, Some(true)) = (&job, &step.key, input.ok) {
-                    // The command gave the job away, and that can be wrong.
+                } else if let (Some(key), true, Some(true)) = (&job, step.is_guess, input.ok) {
                     answer.context = format!(
                         "alwaysmem now holds the job with the key {key:?} as done, because of this step. If the step \
-                         did something else, tell the user, who can open it again with: alwaysmem job {key:?} not-done"
+                         did something else, finish the key as not_done, or the job will never be done."
                     );
                 }
                 step.key = job.or(step.key);
@@ -351,9 +363,7 @@ impl Store {
         }
         let wanted = {
             let mut writer = self.write()?;
-            let project = context.project.as_deref();
-            let is_job = !step.harmless
-                && obligations::key_for(writer.db(), project, &step.input, writer.now())?.is_some();
+            let is_job = matches!(guess(&writer, context, step)?, Guess::Job { .. });
             if !is_job && !command::reaches_out(step) {
                 return Ok(());
             }
@@ -372,6 +382,20 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// The job that a step does, if it doesn't say so itself.
+fn guess(writer: &Writer, context: &Context, step: &Step) -> Result<Guess> {
+    if step.harmless {
+        return Ok(Guess::Nothing);
+    }
+    // As it will be on the disk, since that is what it is compared with.
+    let number = || {
+        let mut draft = Draft::new(Kind::Before, Author::Agent).body(context, step);
+        reflex::number_of(draft.clean())
+    };
+    let project = context.project.as_deref();
+    obligations::guess(writer.db(), project, &step.input, number, writer.now())
 }
 
 /// One text after the other, if there is one already.

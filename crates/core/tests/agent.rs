@@ -226,10 +226,8 @@ fn a_job_is_known_by_its_command() {
             .unwrap()
             .is_empty()
     );
-    assert!(
-        !it.moment(Moment::Before, step("gh pr create --title b"))
-            .allow
-    );
+    let again = it.moment(Moment::Before, step("gh  pr create --title a"));
+    assert!(!again.allow && again.reason.unwrap().contains("not-done"));
     // What only looks at it is no job, and neither is a word about it.
     for text in [
         "grep -r 'gh pr create' .",
@@ -241,22 +239,128 @@ fn a_job_is_known_by_its_command() {
     let mut about = step("gh pr list");
     about["input"]["description"] = "before gh pr create".into();
     assert!(it.moment(Moment::Before, about).allow);
-    let mut reading = json!({"tool": "read", "input": {"path": "gh pr create.md"}});
-    assert!(!it.moment(Moment::Before, reading.clone()).allow);
-    reading["harmless"] = true.into();
+    let reading = json!({"tool": "read", "input": {"path": "gh pr create.md"}, "harmless": true});
     assert!(it.moment(Moment::Before, reading).allow);
-    for text in [
+    for (number, text) in [
+        "gh pr create --title b",
         "cd a && gh pr create",
         "cat body.md | gh  pr create -F -",
         "GH_TOKEN=x gh pr create",
         "bash -c 'gh pr create'",
-    ] {
-        assert!(!it.moment(Moment::Before, step(text)).allow, "{text}");
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Another agent doesn't know yet that it was done.
+        let mut asking = step(text);
+        asking["session"] = number.to_string().into();
+        assert!(!it.moment(Moment::Before, asking).allow, "{text}");
     }
     // In another project it means something else.
     let mut other = input(step("gh pr create"));
     other.project = Some("/baska".into());
     assert!(it.store.moment(Moment::Before, other).unwrap().allow);
+}
+
+#[test]
+fn a_step_that_only_looks_like_a_job_does_not_do_it() {
+    let mut it = Fixture::new();
+    let step = |text: &str| json!({"tool": "Bash", "input": {"command": format!("./gonder.sh mert '{text}'")}});
+    let ended = |text: &str| {
+        let mut ended = step(text);
+        ended["ok"] = true.into();
+        ended
+    };
+    let is_open = |it: &mut Fixture| {
+        let open = it.store.open_obligations(Scope::Everything).unwrap();
+        !open.is_empty()
+    };
+    // The pattern goes with every message to Mert, and not only with the one that was promised for 11:00.
+    let owed = json!({"kind": "job", "what": "Mert'e toplantıyı hatırlat", "key": "hatirlat", "matches": "gonder.sh mert",
+        "due": "2026-12-01T08:00:00Z"});
+    it.owe(owed);
+    let asked = it.moment(Moment::Before, step("merhaba"));
+    let reason = asked.reason.unwrap();
+    assert!(
+        !asked.allow && reason.contains("isn't due before") && reason.contains("hatirlat"),
+        "{reason}"
+    );
+    it.pass(5_000);
+    assert!(it.moment(Moment::Before, step("merhaba")).allow);
+    assert_eq!(it.moment(Moment::After, ended("merhaba")).context, "");
+    assert!(is_open(&mut it), "the reminder is still to come");
+    // It was told, so the next one goes through at once.
+    assert!(it.moment(Moment::Before, step("dosya geldi")).allow);
+    it.moment(Moment::After, ended("dosya geldi"));
+    assert!(is_open(&mut it));
+
+    it.pass(3 * HOUR);
+    assert!(it.moment(Moment::Before, step("toplantı var")).allow);
+    let done = it.moment(Moment::After, ended("toplantı var"));
+    assert!(done.context.contains("as done"), "{}", done.context);
+    assert!(!is_open(&mut it));
+
+    // The same step would be the same job. Another one is asked about once.
+    it.pass(HOUR);
+    assert!(!it.moment(Moment::Before, step("toplantı var")).allow);
+    let asked = it.moment(Moment::Before, step("toplantı bitti"));
+    assert!(!asked.allow && asked.reason.unwrap().contains("was done at"));
+    it.pass(5_000);
+    assert!(it.moment(Moment::Before, step("toplantı bitti")).allow);
+    assert_eq!(
+        it.moment(Moment::After, ended("toplantı bitti")).context,
+        ""
+    );
+    it.pass(5_000);
+    assert!(!it.moment(Moment::Before, step("toplantı var")).allow);
+
+    // What was asked is known after a crash too, but not to a new session.
+    it.reopen();
+    assert!(it.moment(Moment::Before, step("iyi günler")).allow);
+    let mut new = step("iyi günler");
+    new["session"] = "yeni".into();
+    assert!(!it.moment(Moment::Before, new).allow);
+}
+
+#[test]
+fn a_job_can_be_done_before_it_is_due() {
+    let mut it = Fixture::new();
+    it.owe(json!({"kind": "job", "what": "rapor", "key": "rapor", "matches": "./gonder.sh", "due": "2026-12-01T08:00:00Z"}));
+    let step = json!({"tool": "Bash", "input": {"command": "./gonder.sh"}});
+    assert!(!it.moment(Moment::Before, step.clone()).allow);
+    it.store
+        .begin(&project(), Author::Agent, "rapor", None, false)
+        .unwrap();
+    assert!(it.moment(Moment::Before, step.clone()).allow);
+    let mut ended = step.clone();
+    ended["ok"] = true.into();
+    it.moment(Moment::After, ended);
+    it.pass(3 * HOUR);
+    assert!(!it.moment(Moment::Before, step).allow, "only once");
+}
+
+#[test]
+fn an_agent_can_say_that_it_was_another_step() {
+    let mut it = Fixture::new();
+    it.owe(json!({"kind": "job", "what": "rapor", "key": "rapor", "matches": "./gonder.sh"}));
+    let take = |it: &mut Fixture, text: &str| {
+        let step = json!({"tool": "Bash", "input": {"command": format!("./gonder.sh {text}")}});
+        assert!(it.moment(Moment::Before, step.clone()).allow, "{text}");
+        let mut ended = step;
+        ended["ok"] = true.into();
+        let context = it.moment(Moment::After, ended).context;
+        assert!(context.contains("finish the key as not_done"), "{context}");
+    };
+    let undo = |it: &mut Fixture| {
+        it.store
+            .finish(&project(), Author::Agent, "rapor", JobState::NotDone, None)
+    };
+    take(&mut it, "merhaba");
+    undo(&mut it).unwrap();
+    take(&mut it, "rapor");
+    // After a while it can't know that any more.
+    it.wake();
+    assert!(undo(&mut it).is_err());
 }
 
 #[test]

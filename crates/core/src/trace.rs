@@ -54,6 +54,9 @@ pub struct Step {
     /// The job is one of somebody else, so its key isn't told again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_foreign: bool,
+    /// The key wasn't given. The input looks like the one that does the job.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_guess: bool,
 }
 
 /// A step as it is told again.
@@ -245,7 +248,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
     }
 
     if let Some(key) = &step.key {
-        obligations::settle(db, event, &body.context, key, step.tool.as_deref())?;
+        obligations::settle(db, event, &body.context, key, &step)?;
     }
 
     // Where did the values in this input come from?
