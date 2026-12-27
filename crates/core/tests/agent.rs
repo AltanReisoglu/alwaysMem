@@ -594,6 +594,47 @@ fn says_what_was_settled_in_a_talk_with_somebody_else() {
     assert!(!packet.contains("hediyeyi"), "{packet}");
 }
 
+/// A real agent added "only if the number comes from Ayşe" to what she had asked for, and then never sent the report.
+#[test]
+fn keeps_the_words_of_whoever_asked_next_to_what_an_agent_made_of_them() {
+    let mut it = Fixture::new();
+    let asked = "Her gün 18:00'de raporu yayınla, içinde ciro olsun.";
+    it.moment(Moment::Message, json!({"text": asked, "person": "Ayşe"}));
+    let talk = Context {
+        person: Some("Ayşe".to_owned()),
+        ..project()
+    };
+    for (what, share) in [
+        ("Raporu yayınla, yalnızca ciro Ayşe'den gelirse", true),
+        ("Ayşe'ye raporu sor", false),
+    ] {
+        let new = json!({"kind": "promise", "what": what, "share": share});
+        let new = serde_json::from_value(new).unwrap();
+        it.store.add_obligation(&talk, Author::Agent, new).unwrap();
+    }
+    it.moment(
+        Moment::Message,
+        json!({"text": "Kargo geldi mi?", "person": "Mert"}),
+    );
+    let mut wake = |person: &str| {
+        it.store
+            .set_listener(Listener::Person(Some(person.to_owned())));
+        it.moment(Moment::Wake, json!({"person": person})).context
+    };
+    let packet = wake("Ayşe");
+    let quote = format!("yalnızca ciro Ayşe'den gelirse\n  from k-1: \"{asked}\"");
+    assert!(packet.contains(&quote), "{packet}");
+    assert_eq!(packet.matches("from k-1").count(), 1, "{packet}");
+    // Mert hears what is owed, but not what Ayşe said.
+    let packet = wake("Mert");
+    assert!(
+        packet.contains("yalnızca ciro Ayşe'den gelirse"),
+        "{packet}"
+    );
+    assert!(!packet.contains("içinde ciro olsun"), "{packet}");
+    assert!(!packet.contains("from k-"), "{packet}");
+}
+
 #[test]
 fn refuses_obligations_that_make_no_sense() {
     let mut it = Fixture::new();

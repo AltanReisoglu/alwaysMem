@@ -73,7 +73,7 @@ CREATE TABLE task (
 CREATE TABLE obligation (
     id INTEGER PRIMARY KEY, project TEXT, open INTEGER NOT NULL, private INTEGER NOT NULL,
     created_at INTEGER NOT NULL, missed_until INTEGER NOT NULL, matches TEXT, obligation TEXT NOT NULL, person TEXT,
-    closed_at INTEGER, kept INTEGER
+    closed_at INTEGER, kept INTEGER, asked INTEGER
 );
 CREATE TABLE job (
     project TEXT, key TEXT, state TEXT NOT NULL, at INTEGER NOT NULL, event INTEGER NOT NULL,

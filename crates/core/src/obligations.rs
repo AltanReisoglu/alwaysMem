@@ -26,6 +26,8 @@ const LEAST_PATTERN: usize = 8;
 /// Before that, a job without a result may just be running still.
 const PATIENCE: u64 = 10 * 60 * 1000;
 const MOST_DAYS_BACK: usize = 4000;
+/// How far back to look for the message that asked for something.
+const MOST_STEPS_AGO: u64 = 1000;
 /// So many characters of what is owed are told where a step looks like it.
 const MOST_TOLD: usize = 120;
 
@@ -96,6 +98,7 @@ pub struct Schedule {
 #[serde(deny_unknown_fields)]
 pub struct NewObligation {
     pub kind: ObligationKind,
+    /// What was asked for or agreed to, without conditions that nobody named.
     pub what: String,
     /// Who it was promised to, or who asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -980,6 +983,33 @@ pub(crate) fn told_missed(writer: &mut Writer, context: &Context, due: &[Due]) -
     Ok(())
 }
 
+/// The latest message before it in the same talk, which is what the agent was working on.
+fn asked(db: &Connection, before: u64, context: &Context) -> Result<Option<u64>> {
+    let mut statement = db.prepare_cached(
+        "SELECT id FROM event WHERE kind = 'message' AND id BETWEEN ?1 AND ?2 AND project IS ?3 AND person IS ?4
+         ORDER BY id DESC LIMIT 1",
+    )?;
+    let earliest = before.saturating_sub(MOST_STEPS_AGO);
+    let message = params![earliest, before, context.project, context.person];
+    Ok(statement.query_row(message, |row| row.get(0)).optional()?)
+}
+
+/// The messages that asked for these, if whoever is listening may hear them.
+pub(crate) fn messages(db: &Connection, obligations: &[Obligation]) -> Result<Vec<(Ref, u64)>> {
+    let mut statement = db.prepare_cached(
+        "SELECT asked FROM obligation JOIN heard_event ON heard_event.id = asked WHERE obligation.id = ?1",
+    )?;
+    let mut found = Vec::new();
+    for obligation in obligations {
+        let Ref::Obligation(id) = obligation.id else {
+            continue;
+        };
+        let message = statement.query_row([id], |row| row.get(0)).optional()?;
+        found.extend(message.map(|message| (obligation.id, message)));
+    }
+    Ok(found)
+}
+
 pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()> {
     let data = body.data.clone();
     let bad = || view::damaged(db, &format!("the text of k-{}", event.id));
@@ -996,7 +1026,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     )?;
                 }
                 db.prepare_cached(
-                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7, NULL, NULL)",
+                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7, NULL, NULL, ?8)",
                 )?
                 .execute(params![
                     id,
@@ -1006,6 +1036,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     new.matches,
                     serde_json::to_string(&new).expect("an obligation is strings"),
                     body.context.person.as_ref().filter(|_| !new.share),
+                    asked(db, event.id, &body.context)?,
                 ])?;
             }
             Ok(Change::Close { how, .. }) => {
