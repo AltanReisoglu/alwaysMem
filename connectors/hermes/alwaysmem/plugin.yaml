@@ -1,0 +1,11 @@
+name: alwaysmem
+version: 0.1.0
+description: "Permanent memory: the agent knows where it was, what it promised and what it did already, also after a restart or a compaction. Needs the program `alwaysmem`."
+author: AltanReisoglu
+hooks:
+  - pre_llm_call
+  - pre_tool_call
+  - post_tool_call
+  - transform_tool_result
+  - pre_api_request
+  - post_llm_call

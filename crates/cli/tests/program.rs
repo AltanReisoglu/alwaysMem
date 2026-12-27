@@ -735,14 +735,26 @@ fn replays_a_recorded_run() {
 /// The agent that people are shown in the README.
 #[test]
 fn the_example_in_python_works() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python");
-    let test = Command::new("python3")
-        .arg("test_agent.py")
-        .current_dir(folder)
+    python("examples/python", "test_agent.py");
+}
+
+#[test]
+fn the_plugin_for_hermes_works() {
+    python("connectors/hermes", "test_alwaysmem.py");
+}
+
+fn python(folder: &str, test: &str) {
+    let output = Command::new("python3")
+        .arg(test)
+        .current_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(folder),
+        )
         .env("ALWAYSMEM", env!("CARGO_BIN_EXE_alwaysmem"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output();
-    let output = test.expect("this test needs python3");
+        .output()
+        .expect("this test needs python3");
     assert!(
         output.status.success(),
         "{}",
