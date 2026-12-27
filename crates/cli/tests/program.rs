@@ -542,13 +542,25 @@ fn answers_the_hooks_of_claude_code() {
         call
     };
     assert_eq!(hook(call("PreToolUse", json!({}))), Value::Null);
-    assert_eq!(
-        hook(call(
-            "PostToolUse",
-            json!({"tool_response": {"stdout": "ok"}})
-        )),
-        Value::Null
-    );
+    let done = hook(call(
+        "PostToolUse",
+        json!({"tool_response": {"stdout": "ok"}}),
+    ));
+    assert!(context(&done).contains("as done"), "{done}");
+    for (tool, input) in [
+        ("Read", json!({"file_path": "/x/gh pr create.md"})),
+        (
+            "Bash",
+            json!({"command": "grep 'gh pr create' notlar.md", "description": "gh pr create?"}),
+        ),
+    ] {
+        let mut look = call(
+            "PreToolUse",
+            json!({"tool_name": tool, "tool_use_id": "t9"}),
+        );
+        look["tool_input"] = input;
+        assert_eq!(hook(look), Value::Null);
+    }
     let answer = hook(call("PreToolUse", json!({"tool_use_id": "t2"})));
     assert_eq!(
         answer["hookSpecificOutput"]["permissionDecision"], "deny",

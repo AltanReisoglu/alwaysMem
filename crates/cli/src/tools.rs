@@ -353,7 +353,13 @@ pub fn close(store: &mut Store, input: Close) -> Result<Reply> {
 }
 
 pub fn begin(store: &mut Store, context: &Context, input: BeginJob) -> Result<Reply> {
-    match store.begin(context, &input.key, input.what.as_deref(), false)? {
+    match store.begin(
+        context,
+        Author::Agent,
+        &input.key,
+        input.what.as_deref(),
+        false,
+    )? {
         Begin::Go(key) => Reply::new(
             format!("Go ahead. When you know how it went, finish the key {key:?}."),
             json!({"go": true, "key": key}),

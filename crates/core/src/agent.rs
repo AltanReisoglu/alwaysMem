@@ -11,7 +11,7 @@ use crate::notes::{self, Note, Scope};
 use crate::obligations::{self, Begin};
 use crate::packet::doubts;
 use crate::store::Store;
-use crate::trace::{self, Step, brief};
+use crate::trace::{self, Step};
 
 const MOST_NOTES: usize = 5;
 /// Longer notes are cut here, since this goes into the context without anyone asking for it.
@@ -41,6 +41,8 @@ pub struct Input {
     pub call: Option<String>,
     /// The key of a job that must not happen twice.
     pub key: Option<String>,
+    /// `before`: the step can't be a job, whatever it names. Reading or editing a file is like that.
+    pub harmless: bool,
     pub input: Value,
     pub output: Value,
     /// Whether the step went well.
@@ -130,14 +132,18 @@ impl Store {
                 }
                 let mut writer = self.write()?;
                 let project = context.project.as_deref();
-                if step.key.is_none() {
-                    let text = brief(&step.input, usize::MAX);
-                    step.key = obligations::key_for(writer.db(), project, &text, writer.now())?;
+                if step.key.is_none() && !input.harmless {
+                    step.key =
+                        obligations::key_for(writer.db(), project, &step.input, writer.now())?;
                 }
                 let stopped = match &step.key {
                     Some(key) => match obligations::check(&writer, project, key)? {
                         Begin::Go(key) => {
                             step.key = Some(key);
+                            None
+                        }
+                        Begin::Unknown(job) if obligations::is_announced(writer.db(), &job)? => {
+                            step.key = Some(job.key);
                             None
                         }
                         Begin::Done(job) => Some(format!(
@@ -174,6 +180,13 @@ impl Store {
             Moment::After => {
                 let mut writer = self.write()?;
                 let started = trace::open_job(writer.db(), &context.run(), &step)?;
+                if let (Some(key), None, Some(true)) = (&started, &step.key, input.ok) {
+                    // The command gave the job away, and that can be wrong.
+                    answer.context = format!(
+                        "alwaysmem now holds the job with the key {key:?} as done, because of this step. If the step \
+                         did something else, tell the user, who can open it again with: alwaysmem job {key:?} not-done"
+                    );
+                }
                 step.key = started.or(step.key);
                 if let (Some(key), Some(false) | None) = (&step.key, input.ok) {
                     answer.context = format!(

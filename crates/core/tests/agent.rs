@@ -230,10 +230,97 @@ fn a_job_is_known_by_its_command() {
         !it.moment(Moment::Before, step("gh pr create --title b"))
             .allow
     );
+    // What only looks at it is no job, and neither is a word about it.
+    for text in [
+        "grep -r 'gh pr create' .",
+        "sudo /bin/cat a.sh; /bin/echo gh pr create",
+        "git commit -m 'gh pr create'",
+    ] {
+        assert!(it.moment(Moment::Before, step(text)).allow, "{text}");
+    }
+    let mut about = step("gh pr list");
+    about["input"]["description"] = "before gh pr create".into();
+    assert!(it.moment(Moment::Before, about).allow);
+    let mut reading = json!({"tool": "read", "input": {"path": "gh pr create.md"}});
+    assert!(!it.moment(Moment::Before, reading.clone()).allow);
+    reading["harmless"] = true.into();
+    assert!(it.moment(Moment::Before, reading).allow);
+    for text in [
+        "cd a && gh pr create",
+        "cat body.md | gh  pr create -F -",
+        "GH_TOKEN=x gh pr create",
+        "bash -c 'gh pr create'",
+    ] {
+        assert!(!it.moment(Moment::Before, step(text)).allow, "{text}");
+    }
     // In another project it means something else.
     let mut other = input(step("gh pr create"));
     other.project = Some("/baska".into());
     assert!(it.store.moment(Moment::Before, other).unwrap().allow);
+}
+
+#[test]
+fn looking_at_a_job_does_not_do_it() {
+    let mut it = Fixture::new();
+    it.owe(json!({"kind": "job", "what": "rapor", "key": "rapor", "matches": "gonder.sh"}));
+    let step = |text: &str| json!({"tool": "Bash", "input": {"command": text}, "ok": true});
+    for text in ["cat gonder.sh", "chmod +x ./gonder.sh", "./gonder.sh"] {
+        let open = it.store.open_obligations(Scope::Everything).unwrap();
+        assert_eq!(open.len(), 1, "{text} comes after something that ended it");
+        let mut before = step(text);
+        before.as_object_mut().unwrap().remove("ok");
+        it.moment(Moment::Before, before);
+        let answer = it.moment(Moment::After, step(text));
+        assert_eq!(answer.context.contains("as done"), text == "./gonder.sh");
+    }
+    let open = it.store.open_obligations(Scope::Everything).unwrap();
+    assert!(open.is_empty());
+
+    // A pattern may start with such a command itself.
+    it.owe(json!({"kind": "job", "what": "gönder", "key": "push", "matches": "git push origin"}));
+    it.moment(
+        Moment::Before,
+        step("cd a && sudo A=1 git push origin main"),
+    );
+    let answer = it.moment(Moment::After, step("cd a && sudo A=1 git push origin main"));
+    assert!(answer.context.contains("as done"), "{}", answer.context);
+}
+
+#[test]
+fn an_agent_can_do_what_it_said_that_it_begins() {
+    let mut it = Fixture::new();
+    it.owe(json!({"kind": "job", "what": "rapor", "key": "rapor", "matches": "gonder.sh"}));
+    let step =
+        |call: &str| json!({"tool": "Bash", "call": call, "input": {"command": "./gonder.sh"}});
+    let begin = |it: &mut Fixture, by| {
+        let begun = it.store.begin(&project(), by, "rapor", None, false);
+        assert!(matches!(begun, Ok(Begin::Go(_))), "{begun:?}");
+    };
+    let finish = |it: &mut Fixture| {
+        it.store
+            .finish(&project(), Author::Agent, "rapor", JobState::NotDone, None)
+            .unwrap()
+    };
+    begin(&mut it, Author::Agent);
+    assert!(it.moment(Moment::Before, step("1")).allow);
+    assert!(!it.moment(Moment::Before, step("2")).allow, "only once");
+    finish(&mut it);
+
+    // It may have been done between these two.
+    begin(&mut it, Author::Agent);
+    it.reopen();
+    it.wake();
+    assert!(!it.moment(Moment::Before, step("3")).allow);
+    finish(&mut it);
+
+    // `alwaysmem once` runs it itself, and may be at it still.
+    begin(&mut it, Author::Code);
+    assert!(!it.moment(Moment::Before, step("4")).allow);
+    finish(&mut it);
+    let mut once = step("5");
+    once["input"]["command"] = "alwaysmem once rapor -- ./gonder.sh".into();
+    assert!(it.moment(Moment::Before, once).allow);
+    begin(&mut it, Author::Code);
 }
 
 #[test]
@@ -251,13 +338,19 @@ fn a_schedule_comes_once_a_day() {
     let (due, next) = it.store.due(Scope::Everything).unwrap();
     assert_eq!((due.len(), next), (0, Some(START + 24 * HOUR)));
     assert!(
-        it.store.begin(&project(), &key, None, false).is_err(),
+        it.store
+            .begin(&project(), Author::Agent, &key, None, false)
+            .is_err(),
         "its time hasn't come"
     );
 
     it.pass(23 * HOUR);
     assert!(it.wake().contains("DUE since"));
-    let Begin::Go(full) = it.store.begin(&project(), &key, None, false).unwrap() else {
+    let Begin::Go(full) = it
+        .store
+        .begin(&project(), Author::Agent, &key, None, false)
+        .unwrap()
+    else {
         panic!("it can begin");
     };
     assert_eq!(full, format!("{id}/2026-12-02-0900"));
@@ -266,7 +359,7 @@ fn a_schedule_comes_once_a_day() {
         .unwrap();
     assert!(it.store.due(Scope::Everything).unwrap().0.is_empty());
     assert!(matches!(
-        it.store.begin(&project(), &key, None, false),
+        it.store.begin(&project(), Author::Agent, &key, None, false),
         Ok(Begin::Done(_))
     ));
 

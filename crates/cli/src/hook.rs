@@ -11,6 +11,24 @@ use crate::{Result, project_at};
 /// A subagent has a small job, and gets a small packet.
 const ROOM_OF_A_SUBAGENT: usize = 3_000;
 
+/// Tools that do nothing outside of the project. Those that aren't here may do a job that must not happen twice.
+const HARMLESS: &[&str] = &[
+    "Agent",
+    "Edit",
+    "Glob",
+    "Grep",
+    "LS",
+    "MultiEdit",
+    "NotebookEdit",
+    "Read",
+    "Task",
+    "TodoWrite",
+    "ToolSearch",
+    "WebFetch",
+    "WebSearch",
+    "Write",
+];
+
 #[derive(Deserialize)]
 struct Event {
     hook_event_name: String,
@@ -92,6 +110,7 @@ fn try_answer(
                     _ => {}
                 }
             }
+            input.harmless = HARMLESS.contains(&tool.as_str());
             input.tool = Some(tool);
             input.input = event.tool_input;
             input.call = event.tool_use_id;

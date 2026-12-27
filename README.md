@@ -34,6 +34,7 @@ $ echo '{"text": "veritabanının portu neydi?"}' | alwaysmem agent message
 - Yalnızca `wake` ve `after` çağıran ajan da çalışır. Eklediğiniz her an yeni bir yetenek açar.
 - `context` boş değilse modele verin. `allow` false ise aracı çalıştırmayın, `reason` metnini modele verin.
 - Bellek bozulursa cevapta `error` gelir ve ajan devam eder. Tek istisna `key` taşıyan iştir: daha önce yapılıp yapılmadığı bilinemediği için durdurulur.
+- Dosya okuma veya düzenleme gibi araçlarda `before` için `"harmless": true` gönderin. Yoksa adı geçen bir iş, yapılıyor sanılabilir.
 - `project`, `session` ve `agent` alanları isteğe bağlıdır. Aynı anda birden çok oturum veya ajan çalışıyorsa verin.
 
 Modelin belleği kendisinin de kullanması için `alwaysmem tools` komutu araçları model API'lerinin istediği biçimde listeler, `alwaysmem tool <ad> '<json>'` da çalıştırır.
@@ -76,6 +77,7 @@ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
 
 - İş bittiyse komut bir daha çalışmaz.
 - Ajan iş ortasında öldüyse sonuç **belirsiz** olur. alwaysMem tahmin etmez, önce gerçekten olup olmadığına bakılmasını ister. Sonra `alwaysmem job rapor/2026-12 done` veya `not-done` denir.
+- Ajan yükümlülüğü yazarken işin komutunu da verebilir (`matches`, örneğin `gh pr create`). O zaman iş, anahtarı söylenmese de tanınır. `cat` ve `grep` gibi yalnızca bakan komutlar sayılmaz.
 - Koruma, anahtarı bildirilmiş işler içindir. Ajanın haber vermeden yaptığı işi durduramaz.
 
 ## Vakti gelen işler

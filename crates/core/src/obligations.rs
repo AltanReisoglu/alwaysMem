@@ -9,7 +9,7 @@ use jiff::{Timestamp, ToSpan};
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::clock::timestamp;
 use crate::error::{Error, Result};
@@ -17,6 +17,7 @@ use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::notes::Scope;
 use crate::ontology::LinkKind;
 use crate::store::{Store, Writer};
+use crate::trace::brief;
 use crate::{redact, view};
 
 /// A shorter pattern would stop steps that it wasn't meant for.
@@ -104,7 +105,7 @@ pub struct NewObligation {
     /// The key of a job. The same key never starts twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// A piece of the command that does it. A step that has this text counts as the job.
+    /// A piece of the command that does it, such as `gh pr create`. A step that runs this counts as the job.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -267,12 +268,13 @@ impl Store {
     pub fn begin(
         &mut self,
         context: &Context,
+        by: Author,
         key: &str,
         what: Option<&str>,
         again: bool,
     ) -> Result<Begin> {
         let mut writer = self.write()?;
-        begin(&mut writer, context, key, what, again)
+        begin(&mut writer, context, by, key, what, again)
     }
 
     /// Tells what came of a job.
@@ -485,21 +487,102 @@ fn resolve(
     ))
 }
 
-/// The key of the job that a step does, going by its text.
+/// Commands that look at a file, move it about or change it, but don't run it. `alwaysmem once` does run it, and
+/// keeps the key itself.
+const LOOKING: &[&str] = &[
+    "alwaysmem",
+    "awk",
+    "bat",
+    "cat",
+    "cd",
+    "chmod",
+    "cmp",
+    "cp",
+    "diff",
+    "echo",
+    "file",
+    "find",
+    "git",
+    "grep",
+    "head",
+    "less",
+    "ln",
+    "ls",
+    "man",
+    "mkdir",
+    "more",
+    "mv",
+    "nano",
+    "nvim",
+    "printf",
+    "rg",
+    "rm",
+    "sed",
+    "shellcheck",
+    "stat",
+    "tail",
+    "test",
+    "touch",
+    "type",
+    "vi",
+    "vim",
+    "wc",
+    "which",
+];
+
+/// Whether this input does what the pattern says, and doesn't just name it as `cat send.sh` does.
+fn does(input: &Value, pattern: &str) -> bool {
+    let pattern = squeeze(pattern);
+    // Next to a command there may be words about it, which run nothing.
+    let command = ["command", "cmd"]
+        .iter()
+        .find_map(|field| input[field].as_str())
+        .or(input.as_str());
+    let Some(command) = command else {
+        return brief(input, usize::MAX).contains(&pattern);
+    };
+    if !squeeze(command).contains(&pattern) {
+        return false;
+    }
+    let mut parts = command
+        .split(['\n', ';', '&', '|', '(', ')'])
+        .map(squeeze)
+        .filter(|part| part.contains(&pattern))
+        .peekable();
+    parts.peek().is_none() // The pattern itself has several parts.
+        || parts.any(|part| {
+            let words: Vec<&str> = part
+                .split(' ')
+                .skip_while(|word| *word == "sudo" || word.contains('='))
+                .collect();
+            let first = words.first().and_then(|word| word.rsplit('/').next());
+            words.join(" ").starts_with(&pattern)
+                || !first.is_some_and(|first| LOOKING.contains(&first))
+        })
+}
+
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The key of the job that a step does, going by its input.
 pub(crate) fn key_for(
     db: &Connection,
     project: Option<&str>,
-    text: &str,
+    input: &Value,
     now: u64,
 ) -> Result<Option<String>> {
-    let ids: Vec<u64> = db
+    let patterns: Vec<(u64, String)> = db
         .prepare_cached(
-            "SELECT id FROM obligation WHERE matches IS NOT NULL AND instr(?1, matches) > 0
-             AND project IS ?2 ORDER BY open DESC, length(matches) DESC, id DESC",
+            "SELECT id, matches FROM obligation WHERE matches IS NOT NULL AND project IS ?1
+             ORDER BY open DESC, length(matches) DESC, id DESC",
         )?
-        .query_map(params![text, project], |row| row.get(0))?
+        .query_map(params![project], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    for id in ids {
+    for (id, pattern) in patterns {
+        if !does(input, &pattern) {
+            continue;
+        }
         // A schedule whose first time hasn't come has no key yet, and stops nothing.
         if let Ok((key, _, _)) = resolve(db, project, &Ref::Obligation(id).to_string(), now) {
             return Ok(Some(key));
@@ -519,9 +602,26 @@ pub(crate) fn check(writer: &Writer, project: Option<&str>, key: &str) -> Result
     })
 }
 
+/// Whether the agent has only said that it begins this job, so that the first step which does it isn't a second time.
+/// If the agent woke up since, nobody knows whether such a step was lost.
+pub(crate) fn is_announced(db: &Connection, job: &Job) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*) FROM job JOIN event ON event.id = job.event
+             WHERE job.project = ?1 AND job.key = ?2 AND job.state = 'planned'
+             AND event.kind = 'job' AND event.author = 'agent' AND NOT EXISTS (
+                 SELECT 1 FROM event AS later
+                 WHERE later.kind = 'wake' AND later.id > job.event AND later.project IS event.project)",
+        )?
+        .query_row([job.project.as_deref().unwrap_or(""), &job.key], |row| {
+            row.get(0)
+        })?)
+}
+
 fn begin(
     writer: &mut Writer,
     context: &Context,
+    by: Author,
     key: &str,
     what: Option<&str>,
     again: bool,
@@ -539,7 +639,7 @@ fn begin(
     save(
         writer,
         &context,
-        Author::Agent,
+        by,
         owner,
         &key,
         JobState::Planned,

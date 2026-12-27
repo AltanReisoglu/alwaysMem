@@ -16,7 +16,7 @@ pub fn run(
     again: bool,
     command: &[String],
 ) -> Result<ExitCode> {
-    let key = match store.begin(context, key, Some(&command.join(" ")), again)? {
+    let key = match store.begin(context, Author::Code, key, Some(&command.join(" ")), again)? {
         Begin::Go(key) => key,
         Begin::Done(job) => {
             eprintln!(
