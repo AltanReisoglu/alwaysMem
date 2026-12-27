@@ -270,6 +270,7 @@ mod tests {
                 shown: vec![],
                 held: vec![],
                 erased: vec![],
+                hint: None,
                 version: "s-1".into(),
                 private: false,
                 content: None,

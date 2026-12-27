@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use alwaysmem_core::{Added, Author, Context, Input, NewNote, Note, Ref, Scope, Store};
+use alwaysmem_core::{Added, Author, Context, Hints, Input, NewNote, Note, Ref, Scope, Store};
 use tempfile::{TempDir, tempdir};
 
 pub const HOUR: u64 = 3_600_000;
@@ -42,7 +42,12 @@ impl Fixture {
 
 fn open(folder: &Path, now: &Arc<AtomicU64>) -> Store {
     let now = now.clone();
-    Store::open_with(folder, Box::new(move || now.load(Ordering::SeqCst))).unwrap()
+    let mut store = Store::open_with(folder, Box::new(move || now.load(Ordering::SeqCst))).unwrap();
+    store.set_hints(Hints {
+        hide_one_in: 0,
+        ..Hints::default()
+    });
+    store
 }
 
 pub fn note(text: &str) -> NewNote {

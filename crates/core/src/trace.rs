@@ -9,6 +9,7 @@ use serde_json::Value;
 use crate::error::{Error, Result};
 use crate::event::{Body, Envelope, Kind, Ref};
 use crate::ontology::LinkKind;
+use crate::reflex::{self, Act};
 use crate::search::{fold, wanted};
 use crate::store::{Store, floor};
 use crate::view::{self, link};
@@ -46,6 +47,9 @@ pub struct Step {
     /// Why the agent woke up, such as `resume`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub source: Option<String>,
+    /// It does nothing outside of the project, and if it writes nothing, nothing at all.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub harmless: bool,
 }
 
 /// A step as it is told again.
@@ -120,7 +124,7 @@ pub(crate) fn cut(text: &str, room: usize) -> String {
     format!("{start} … {end}")
 }
 
-fn collect(value: &Value, each: &mut impl FnMut(&str)) {
+pub(crate) fn collect(value: &Value, each: &mut impl FnMut(&str)) {
     match value {
         Value::String(text) => each(text),
         Value::Number(number) => each(&number.to_string()),
@@ -165,6 +169,13 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
         }
     }
 
+    let started = match event.kind {
+        Kind::After => open_step(db, &run, &step)?,
+        _ => None,
+    };
+    let act = started.as_ref().and_then(|started| started.act.clone());
+    reflex::apply(db, event, body, act)?;
+
     let current: Option<String> = view::meta(db, &format!("task\n{run}"))?;
     if let Some(task) = step.task.map(|task| task.to_string()).or(current) {
         link(db, &origin, LinkKind::PartOf.name(), &task)?;
@@ -172,17 +183,16 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
 
     let mut has_input = matches!(event.kind, Kind::Before);
     if event.kind == Kind::After {
-        let started = open_step(db, &run, &step)?;
         has_input = started.is_none();
-        if let Some(started) = started {
+        if let Some(Started { event, .. }) = started {
             link(
                 db,
                 &origin,
                 LinkKind::ResultOf.name(),
-                &format!("k-{started}"),
+                &format!("k-{event}"),
             )?;
             db.prepare_cached("DELETE FROM open_step WHERE event = ?1")?
-                .execute([started])?;
+                .execute([event])?;
         }
         let project = body.context.project.as_deref();
         for (kind, paths) in [
@@ -195,14 +205,15 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
         }
     }
     if event.kind == Kind::Before {
-        db.prepare_cached("INSERT INTO open_step VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+        db.prepare_cached("INSERT INTO open_step VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
             .execute(params![
                 event.id,
                 run,
                 step.call,
                 step.tool,
                 body.context.project,
-                step.key
+                step.key,
+                serde_json::to_string(&Act::of(&body.data)).expect("it is numbers and strings"),
             ])?;
     }
 
@@ -244,24 +255,28 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
     Ok(())
 }
 
-/// The key of the job that began with the step that this one is the result of.
-pub(crate) fn open_job(db: &Connection, run: &str, step: &Step) -> Result<Option<String>> {
-    let Some(started) = open_step(db, run, step)? else {
-        return Ok(None);
-    };
-    Ok(db
-        .prepare_cached("SELECT job FROM open_step WHERE event = ?1")?
-        .query_row([started], |row| row.get(0))?)
+/// A step that has begun.
+pub(crate) struct Started {
+    pub event: u64,
+    /// The key of the job that it does.
+    pub job: Option<String>,
+    pub act: Option<Act>,
 }
 
 /// The step that this one is the result of.
-fn open_step(db: &Connection, run: &str, step: &Step) -> Result<Option<u64>> {
+pub(crate) fn open_step(db: &Connection, run: &str, step: &Step) -> Result<Option<Started>> {
     Ok(db
         .prepare_cached(
-            "SELECT event FROM open_step WHERE run = ?1 AND call IS ?2 AND tool IS ?3
+            "SELECT event, job, act FROM open_step WHERE run = ?1 AND call IS ?2 AND tool IS ?3
              ORDER BY event DESC LIMIT 1",
         )?
-        .query_row(params![run, step.call, step.tool], |row| row.get(0))
+        .query_row(params![run, step.call, step.tool], |row| {
+            Ok(Started {
+                event: row.get(0)?,
+                job: row.get(1)?,
+                act: serde_json::from_str(&row.get::<_, String>(2)?).ok(),
+            })
+        })
         .optional()?)
 }
 
@@ -357,51 +372,6 @@ impl Store {
             .ok_or(Error::NotFound(what))
     }
 
-    /// Reads steps again, without those that were erased or that repeat a forgotten note.
-    pub(crate) fn recorded(&mut self, ids: &[u64], limit: usize) -> Result<Vec<Recorded>> {
-        let (rows, hidden) = self.read(|db| {
-            let mut statement = db.prepare_cached(
-                "SELECT at, kind, ok, content FROM event WHERE id = ?1
-                 AND kind IN ('wake', 'message', 'before', 'after', 'end')",
-            )?;
-            let mut rows = Vec::new();
-            for id in ids {
-                let row = statement
-                    .query_row([id], |row| {
-                        let kind: String = row.get(1)?;
-                        Ok((*id, row.get(0)?, kind, row.get(2)?, row.get(3)?))
-                    })
-                    .optional()?;
-                rows.extend(row);
-            }
-            Ok((rows, notes::hidden_texts(db)?))
-        })?;
-        let mut found = Vec::new();
-        for (id, at, kind, ok, content) in rows {
-            if found.len() >= limit {
-                break;
-            }
-            let content: Option<String> = content;
-            let Some(body) = self.body(content.as_deref())? else {
-                continue;
-            };
-            if repeats(&body.data, &hidden) {
-                continue;
-            }
-            found.push(Recorded {
-                id: Ref::Event(id),
-                at,
-                kind: serde_json::from_value(Value::from(kind)).unwrap_or(Kind::After),
-                ok,
-                project: body.context.project,
-                session: body.context.session,
-                agent: body.context.agent,
-                step: serde_json::from_value(body.data).unwrap_or_default(),
-            });
-        }
-        Ok(found)
-    }
-
     /// The links from and to something, such as `n-12` or `file:/full/path`.
     pub fn links(&mut self, what: &str) -> Result<Vec<(String, String, String)>> {
         self.read(|db| {
@@ -414,6 +384,63 @@ impl Store {
             Ok(rows.collect::<rusqlite::Result<_>>()?)
         })
     }
+}
+
+type Row = (u64, u64, String, Option<bool>, Option<String>);
+
+/// What the view knows about these steps, and the texts that must not be told again.
+pub(crate) fn find(db: &Connection, ids: &[u64]) -> Result<(Vec<Row>, HashSet<String>)> {
+    let mut statement = db.prepare_cached(
+        "SELECT id, at, kind, ok, content FROM event WHERE id = ?1
+         AND kind IN ('wake', 'message', 'before', 'after', 'end')",
+    )?;
+    let mut rows = Vec::new();
+    for id in ids {
+        let row = statement
+            .query_row([id], |row| {
+                Ok((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                ))
+            })
+            .optional()?;
+        rows.extend(row);
+    }
+    Ok((rows, notes::hidden_texts(db)?))
+}
+
+/// Reads their texts, and leaves out the steps that were erased or that repeat a forgotten note.
+pub(crate) fn tell(
+    (rows, hidden): (Vec<Row>, HashSet<String>),
+    limit: usize,
+    body: impl Fn(Option<&str>) -> Result<Option<Body>>,
+) -> Result<Vec<Recorded>> {
+    let mut found = Vec::new();
+    for (id, at, kind, ok, content) in rows {
+        if found.len() >= limit {
+            break;
+        }
+        let Some(body) = body(content.as_deref())? else {
+            continue;
+        };
+        if repeats(&body.data, &hidden) {
+            continue;
+        }
+        found.push(Recorded {
+            id: Ref::Event(id),
+            at,
+            kind: serde_json::from_value(Value::from(kind)).unwrap_or(Kind::After),
+            ok,
+            project: body.context.project,
+            session: body.context.session,
+            agent: body.context.agent,
+            step: serde_json::from_value(body.data).unwrap_or_default(),
+        });
+    }
+    Ok(found)
 }
 
 /// Whether any of the folded texts is in the value.

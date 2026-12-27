@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use alwaysmem_core::{
-    Author, Context, EraseRequest, Input, JobState, Moment, NewNote, NoteKind, Ref, Scope, Store,
-    clock, ontology,
+    Author, Context, EraseRequest, Hints, Input, JobState, Moment, NewNote, NoteKind, Ref, Rule,
+    Scope, Store, clock, ontology,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -480,7 +480,31 @@ fn open(directory: Option<PathBuf>) -> Result<Store> {
         }
         Err(_) => clock::system(),
     };
-    Ok(Store::open_with(directory, clock)?)
+    let mut store = Store::open_with(directory, clock)?;
+    store.set_hints(hints()?);
+    Ok(store)
+}
+
+/// Some agents notice a part of this on their own, and comparing needs runs without hints.
+fn hints() -> Result<Hints> {
+    let mut hints = Hints::default();
+    if let Ok(number) = env::var("ALWAYSMEM_HIDE_ONE_IN") {
+        hints.hide_one_in = number
+            .parse()
+            .map_err(|_| "ALWAYSMEM_HIDE_ONE_IN has to be a number, and 0 hides nothing")?;
+    }
+    if let Ok(rules) = env::var("ALWAYSMEM_SKIP_HINTS") {
+        hints.skip = match rules.trim() {
+            "" => Vec::new(),
+            "all" => Rule::ALL.to_vec(),
+            rules => rules
+                .split(',')
+                .map(str::parse)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|error| format!("ALWAYSMEM_SKIP_HINTS: {error}"))?,
+        };
+    }
+    Ok(hints)
 }
 
 fn standard_input() -> Result<String> {

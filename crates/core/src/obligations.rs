@@ -17,8 +17,8 @@ use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::notes::Scope;
 use crate::ontology::LinkKind;
 use crate::store::{Store, Writer};
-use crate::trace::brief;
-use crate::{redact, view};
+
+use crate::{command, redact, view};
 
 /// A shorter pattern would stop steps that it wasn't meant for.
 const LEAST_PATTERN: usize = 8;
@@ -487,84 +487,6 @@ fn resolve(
     ))
 }
 
-/// Commands that look at a file, move it about or change it, but don't run it. `alwaysmem once` does run it, and
-/// keeps the key itself.
-const LOOKING: &[&str] = &[
-    "alwaysmem",
-    "awk",
-    "bat",
-    "cat",
-    "cd",
-    "chmod",
-    "cmp",
-    "cp",
-    "diff",
-    "echo",
-    "file",
-    "find",
-    "git",
-    "grep",
-    "head",
-    "less",
-    "ln",
-    "ls",
-    "man",
-    "mkdir",
-    "more",
-    "mv",
-    "nano",
-    "nvim",
-    "printf",
-    "rg",
-    "rm",
-    "sed",
-    "shellcheck",
-    "stat",
-    "tail",
-    "test",
-    "touch",
-    "type",
-    "vi",
-    "vim",
-    "wc",
-    "which",
-];
-
-/// Whether this input does what the pattern says, and doesn't just name it as `cat send.sh` does.
-fn does(input: &Value, pattern: &str) -> bool {
-    let pattern = squeeze(pattern);
-    // Next to a command there may be words about it, which run nothing.
-    let command = ["command", "cmd"]
-        .iter()
-        .find_map(|field| input[field].as_str())
-        .or(input.as_str());
-    let Some(command) = command else {
-        return brief(input, usize::MAX).contains(&pattern);
-    };
-    if !squeeze(command).contains(&pattern) {
-        return false;
-    }
-    let mut parts = command
-        .split(['\n', ';', '&', '|', '(', ')'])
-        .map(squeeze)
-        .filter(|part| part.contains(&pattern))
-        .peekable();
-    parts.peek().is_none() // The pattern itself has several parts.
-        || parts.any(|part| {
-            let words: Vec<&str> = part
-                .split(' ')
-                .skip_while(|word| *word == "sudo" || word.contains('='))
-                .collect();
-            let first = words.first().and_then(|word| word.rsplit('/').next());
-            words.join(" ").starts_with(&pattern)
-                || !first.is_some_and(|first| LOOKING.contains(&first))
-        })
-}
-
-fn squeeze(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
 /// The key of the job that a step does, going by its input.
 pub(crate) fn key_for(
     db: &Connection,
@@ -580,7 +502,7 @@ pub(crate) fn key_for(
         .query_map(params![project], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     for (id, pattern) in patterns {
-        if !does(input, &pattern) {
+        if !command::does(input, &pattern) {
             continue;
         }
         // A schedule whose first time hasn't come has no key yet, and stops nothing.

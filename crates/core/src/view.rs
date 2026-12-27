@@ -15,7 +15,7 @@ use crate::log::Position;
 use crate::{notes, obligations, tasks, trace};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -35,8 +35,21 @@ CREATE TABLE link (origin TEXT, kind TEXT, target TEXT, PRIMARY KEY (origin, kin
 CREATE INDEX link_target ON link (target);
 CREATE VIRTUAL TABLE trace USING fts5(text);
 CREATE TABLE seen_value (run TEXT, value TEXT, event INTEGER, PRIMARY KEY (run, value)) WITHOUT ROWID;
-CREATE TABLE open_step (event INTEGER PRIMARY KEY, run TEXT, call TEXT, tool TEXT, project TEXT, job TEXT);
+CREATE TABLE open_step (event INTEGER PRIMARY KEY, run TEXT, call TEXT, tool TEXT, project TEXT, job TEXT, act TEXT);
 CREATE TABLE shown (run TEXT, what TEXT, event INTEGER, PRIMARY KEY (run, what)) WITHOUT ROWID;
+CREATE TABLE timeline (
+    event INTEGER PRIMARY KEY, run INTEGER NOT NULL, project TEXT, kind INTEGER NOT NULL, step INTEGER NOT NULL,
+    ok INTEGER, result INTEGER, size INTEGER NOT NULL, errors TEXT NOT NULL, waits INTEGER NOT NULL,
+    changed INTEGER NOT NULL
+);
+CREATE INDEX timeline_run ON timeline (run, event);
+CREATE INDEX timeline_step ON timeline (project, step, event);
+CREATE INDEX timeline_changed ON timeline (project, event) WHERE changed;
+CREATE TABLE missing (
+    project TEXT NOT NULL, program TEXT, run INTEGER, event INTEGER, times INTEGER, PRIMARY KEY (project, program)
+) WITHOUT ROWID;
+CREATE TABLE woken (run INTEGER PRIMARY KEY, event INTEGER NOT NULL);
+CREATE TABLE hinted (run INTEGER, key TEXT, event INTEGER, times INTEGER, PRIMARY KEY (run, key)) WITHOUT ROWID;
 CREATE TABLE note (
     id INTEGER PRIMARY KEY, event INTEGER NOT NULL, state TEXT NOT NULL, project TEXT, private INTEGER NOT NULL,
     text TEXT NOT NULL, length INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,

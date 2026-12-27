@@ -110,7 +110,9 @@ fn try_answer(
                     _ => {}
                 }
             }
-            input.harmless = HARMLESS.contains(&tool.as_str());
+            // What a subagent did in the end can be anything.
+            let is_over = name != "PreToolUse" && matches!(tool.as_str(), "Agent" | "Task");
+            input.harmless = HARMLESS.contains(&tool.as_str()) && !is_over;
             input.tool = Some(tool);
             input.input = event.tool_input;
             input.call = event.tool_use_id;

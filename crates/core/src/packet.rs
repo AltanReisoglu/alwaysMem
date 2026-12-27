@@ -3,6 +3,7 @@
 //! It has a hard limit, and it says what it left out.
 
 use crate::clock::{day, local};
+use crate::compile::Told;
 use crate::error::Result;
 use crate::event::{Context, Ref};
 use crate::notes::{self, Note, NoteKind, Scope};
@@ -80,7 +81,12 @@ impl Builder {
 }
 
 impl Store {
-    pub(crate) fn packet(&mut self, context: &Context, room: Option<usize>) -> Result<Packet> {
+    pub(crate) fn packet(
+        &mut self,
+        context: &Context,
+        room: Option<usize>,
+        told: Option<&Told>,
+    ) -> Result<Packet> {
         let room = room.unwrap_or(DEFAULT_ROOM).max(LEAST_ROOM);
         let preferences = self.preferences()?;
         let now = self.now();
@@ -115,6 +121,12 @@ impl Store {
             shown: Vec::new(),
             held: Vec::new(),
         };
+
+        let lines = told.filter(|told| !told.text.is_empty()).map(|told| Line {
+            what: None,
+            text: told.text.clone(),
+        });
+        builder.section("Nothing is moving", lines.into_iter().collect(), 40, "");
 
         let rest = format!("Read {}", self.preferences_path().display());
         let lines = preferences.lines().map(|text| Line {

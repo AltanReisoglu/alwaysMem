@@ -73,10 +73,13 @@ impl Store {
     }
 }
 
-/// FNV-1a. It only has to notice a change, and to stay the same between versions of the program.
 pub(crate) fn hash(text: &str) -> String {
-    let hash = text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
+    format!("{:016x}", fnv(text))
+}
+
+/// FNV-1a. It only has to notice a change, and to stay the same between versions of the program.
+pub(crate) fn fnv(text: &str) -> u64 {
+    text.bytes().fold(0xcbf2_9ce4_8422_2325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
-    });
-    format!("{hash:016x}")
+    })
 }

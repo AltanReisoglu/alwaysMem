@@ -14,6 +14,8 @@ fn program(data: &Path, project: &Path) -> Command {
         .env_remove("CLAUDE_PROJECT_DIR")
         .env_remove("ALWAYSMEM_PROJECT")
         .env_remove("ALWAYSMEM_NOW")
+        .env_remove("ALWAYSMEM_SKIP_HINTS")
+        .env("ALWAYSMEM_HIDE_ONE_IN", "0")
         .current_dir(project);
     command
 }
@@ -611,6 +613,40 @@ fn answers_the_hooks_of_claude_code() {
 }
 
 /// The agent that people are shown in the README.
+#[test]
+fn tells_claude_code_that_it_is_stuck() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let failed = json!({"hook_event_name": "PostToolUseFailure", "session_id": "a", "tool_name": "Bash",
+        "tool_input": {"command": "curl localhost:5433", "description": "Try it"},
+        "error": "Exit code 7\ncurl: (7) Failed to connect to localhost port 5433"});
+    let hook = |skip: &str| {
+        let mut child = program(data.path(), project.path())
+            .arg("hook")
+            .env("ALWAYSMEM_SKIP_HINTS", skip)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{failed}").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(hook(""), "");
+    assert_eq!(hook("all"), "");
+    assert_eq!(hook("same_step, same_result,same_error"), "");
+    assert!(
+        hook("same_errors").contains("is no rule"),
+        "a mistake is told, and stops nothing"
+    );
+    let answer: Value = serde_json::from_str(&hook("")).unwrap();
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.contains("failed 4 times in the same way"),
+        "{context}"
+    );
+}
+
 #[test]
 fn the_example_in_python_works() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python");
