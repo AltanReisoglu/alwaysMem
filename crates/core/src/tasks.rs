@@ -315,7 +315,7 @@ pub(crate) fn open(db: &Connection, scope: Scope) -> Result<Vec<StoredTask>> {
 }
 
 /// The task, if whoever is listening may hear of it.
-fn heard(db: &Connection, id: Ref) -> Result<StoredTask> {
+pub(crate) fn heard(db: &Connection, id: Ref) -> Result<StoredTask> {
     if people::is_kept(db, id)? {
         return Err(Error::NotFound(id));
     }

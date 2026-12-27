@@ -138,12 +138,13 @@ impl Client {
     }
 }
 
-const TOOLS: [&str; 17] = [
+const TOOLS: [&str; 18] = [
     "begin",
     "change_task",
     "close",
     "finish",
     "forget",
+    "graph",
     "history",
     "life",
     "links",

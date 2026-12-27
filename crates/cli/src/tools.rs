@@ -3,7 +3,7 @@
 //! The comments on the fields are what a model reads about them, so change them with care.
 
 use alwaysmem_core::{
-    Added, Author, Begin, Context, End, Job, JobState, NewNote, NewObligation, Note, NoteKind,
+    Added, Ask, Author, Begin, Context, End, Job, JobState, NewNote, NewObligation, Note, NoteKind,
     ROOM_OF_A_LIFE, Recorded, Ref, Scope, Store, TaskChange, clock,
 };
 use rmcp::schemars;
@@ -193,6 +193,41 @@ pub struct Links {
 
 #[derive(Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+pub struct Graph {
+    question: Question,
+    /// What it is about, such as n-12, k-12 or the path of a file. The last two questions don't need it.
+    what: Option<String>,
+}
+
+#[derive(Clone, Copy, Deserialize, schemars::JsonSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+pub enum Question {
+    /// Why a note or a task is there: the reason, the steps that show it, and what it depends on.
+    Why,
+    /// Which notes and tasks come from a step or a file, or depend on a note. Ask before you rely on something that has changed.
+    RestsOn,
+    /// Which constraints and decisions go with a file. Ask before you change it.
+    About,
+    /// Every constraint that holds, without leaving any out.
+    Constraints,
+    /// The decisions without a reason.
+    Unexplained,
+}
+
+impl From<Question> for Ask {
+    fn from(question: Question) -> Ask {
+        match question {
+            Question::Why => Ask::Why,
+            Question::RestsOn => Ask::RestsOn,
+            Question::About => Ask::About,
+            Question::Constraints => Ask::Constraints,
+            Question::Unexplained => Ask::Unexplained,
+        }
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct Report {
     /// The note that is wrong, such as n-12. Leave it out if something is missing.
     note: Option<Ref>,
@@ -231,6 +266,7 @@ pub fn call(store: &mut Store, context: &Context, name: &str, input: Value) -> R
         "begin" => begin(store, context, read(input)?),
         "finish" => finish(store, context, read(input)?),
         "links" => links(store, read(input)?),
+        "graph" => graph(store, context, read(input)?),
         "report" => report(store, context, read(input)?),
         "suggest_preference" => suggest_preference(store, context, read(input)?),
         _ => Err(format!("there is no tool {name:?}. `alwaysmem tools` lists them").into()),
@@ -457,6 +493,11 @@ pub fn links(store: &mut Store, input: Links) -> Result<Reply> {
         lines.join("\n")
     };
     Reply::new(text, json!({"links": links}))
+}
+
+pub fn graph(store: &mut Store, context: &Context, input: Graph) -> Result<Reply> {
+    let found = store.ask(context, input.question.into(), input.what.as_deref())?;
+    Reply::new(show::found(&found), json!({"found": found}))
 }
 
 pub fn report(store: &mut Store, context: &Context, input: Report) -> Result<Reply> {

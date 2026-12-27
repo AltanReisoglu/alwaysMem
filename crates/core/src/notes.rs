@@ -404,6 +404,7 @@ pub(crate) fn of_kind(
         "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
          AND json_extract(note, '$.kind') = ?3 ORDER BY updated_at DESC, id DESC LIMIT ?4",
     )?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = statement.query_map(params![all, project, kind.name(), limit], |row| {
         row.get::<_, String>(0)
     })?;

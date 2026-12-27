@@ -120,6 +120,14 @@ impl Server {
     }
 
     #[tool(
+        description = "How things in memory go together: why something was decided, what rests on a step or a file, which constraints and decisions go with a file, every constraint that holds, and decisions without a reason. The answer leaves nothing out that is written down.",
+        annotations(read_only_hint = true)
+    )]
+    fn graph(&self, Parameters(input): Parameters<tools::Graph>) -> Answer {
+        self.run(|store, context| tools::graph(store, context, input))
+    }
+
+    #[tool(
         description = "What something is linked to: what a note rests on, which steps touched a file, what a task consists of.",
         annotations(read_only_hint = true)
     )]

@@ -196,6 +196,14 @@ fn hears_nothing_of_it(other: Option<&str>) {
             inputs.push(json!({"query": "hediye fiyat ara siparis", "all_projects": true}));
             inputs.push(json!({"limit": 50, "all_projects": true}));
             inputs.push(json!({"what": "file:/bot/liste.txt"}));
+            for (question, what) in [
+                ("rests_on", "/bot/liste.txt"),
+                ("about", "/bot/liste.txt"),
+                ("constraints", ""),
+                ("unexplained", ""),
+            ] {
+                inputs.push(json!({"question": question, "what": what}));
+            }
             inputs.push(json!({"text": "Hediye sürpriz.", "sources": ["k-3"]}));
             for input in inputs {
                 let named = input.to_string();

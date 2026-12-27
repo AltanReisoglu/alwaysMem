@@ -1,8 +1,8 @@
 //! How things look at a terminal and to a model.
 
 use alwaysmem_core::{
-    Count, Due, Effect, Line, Looked, Note, Obligation, Opened, Rule, STEPS_AFTER, StoredTask,
-    clock, describe_task,
+    Count, Due, Effect, Found, Line, Looked, Note, Obligation, Opened, Rule, STEPS_AFTER,
+    StoredTask, clock, describe_task,
 };
 use serde_json::Value;
 
@@ -117,6 +117,20 @@ pub fn opened(opened: &Opened) -> String {
         text.push_str(&format!("\n  {}", step.line(400)));
     }
     text
+}
+
+pub fn found(found: &[Found]) -> String {
+    let lines: Vec<String> = found
+        .iter()
+        .map(|each| match each.text.as_str() {
+            "" => format!("{} ({})", each.what, each.how),
+            text => format!("{} {text} ({})", each.what, each.how),
+        })
+        .collect();
+    match lines.is_empty() {
+        true => "nothing is written down about that".to_owned(),
+        false => lines.join("\n"),
+    }
 }
 
 fn only_for(person: &Option<String>) -> String {

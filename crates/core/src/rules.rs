@@ -84,9 +84,14 @@ fn read(preferences: &str) -> Vec<Preference> {
 
 /// Whether the step does what the pattern says. The pattern is a piece of a command, or of the name of a tool, or
 /// of the path of a file that the step writes.
+/// Whether a rule goes with writing to this file.
+pub(crate) fn fits_path(path: &str, when: &str) -> bool {
+    path.contains(when)
+}
+
 fn fits(step: &Step, when: &str) -> bool {
     step.tool.as_deref().is_some_and(|tool| tool.contains(when))
-        || step.writes.iter().any(|path| path.contains(when))
+        || step.writes.iter().any(|path| fits_path(path, when))
         || !step.harmless && command::does(&command::without_once(&step.input), when)
 }
 

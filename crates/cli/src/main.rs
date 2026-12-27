@@ -133,6 +133,12 @@ enum Command {
     Job { key: String, state: StateArgument },
     /// Show what something is linked to, such as n-12 or file:/full/path
     Links { what: String },
+    /// Answer one of five questions about how things go together, without a model
+    Graph {
+        question: tools::Question,
+        /// What it is about, such as n-12, k-12 or the path of a file. The last two questions don't need it
+        what: Option<String>,
+    },
     /// Destroy texts for good, after showing what will be gone
     Erase {
         /// Such as n-12, k-12, g-12 or y-12
@@ -394,6 +400,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             for (origin, kind, target) in store.links(&what)? {
                 println!("{origin} {kind} {target}");
             }
+        }
+        Command::Graph { question, what } => {
+            let found = store.ask(&context, question.into(), what.as_deref())?;
+            println!("{}", show::found(&found));
         }
         Command::Erase {
             what,
