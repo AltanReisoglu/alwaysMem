@@ -32,8 +32,9 @@ class Memory:
         """Call this when the agent starts, and after its context was cut."""
         return self._moment("wake", more).context
 
-    def message(self, text):
-        return self._moment("message", {"text": text}).context
+    def message(self, text, **more):
+        """If `person` is a group, say with `speaker` who of them wrote it."""
+        return self._moment("message", {"text": text, **more}).context
 
     def before(self, tool, input=None, **more):
         """Don't run the tool if `allow` is false, and give the model `reason` instead.

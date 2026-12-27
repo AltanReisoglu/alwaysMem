@@ -130,6 +130,8 @@ struct Judged {
 pub(crate) struct Door {
     /// The messages of which everything may be told.
     open: BTreeSet<Ref>,
+    /// The words in the names of those who wrote them. Who said something is no secret then.
+    names: BTreeSet<String>,
 }
 
 impl Door {
@@ -164,9 +166,13 @@ impl Door {
                     one_line(&judged.private).is_empty() && (judged.tell_everybody || is_on_topic)
                 })
         };
-        let open = steps.into_iter().filter(is_open).map(|step| step.id);
+        let open: Vec<&Recorded> = steps.into_iter().filter(is_open).collect();
+        let names = open
+            .iter()
+            .filter_map(|step| step.speaker.as_ref().or(step.person.as_ref()));
         Door {
-            open: open.collect(),
+            names: names.flat_map(|name| words(name)).collect(),
+            open: open.iter().map(|step| step.id).collect(),
         }
     }
 
@@ -184,7 +190,7 @@ impl Door {
             return Some(format!("{source} isn't for everybody"));
         }
         // A word from elsewhere in the talk may be the private one.
-        let (mut open, mut kept) = (BTreeSet::new(), BTreeSet::new());
+        let (mut open, mut kept) = (self.names.clone(), BTreeSet::new());
         for (what, text) in texts {
             match is_open(what) {
                 true => open.extend(words(text)),

@@ -203,16 +203,18 @@ fn one_private_thing_keeps_all_of_it_private() {
 fn a_word_from_the_rest_of_the_talk_keeps_a_note_private() {
     let mut fixture = Fixture::new();
     let store = &mut fixture.store;
-    says(store, "ayse", "Mert borcunu ödemedi.");
+    says(store, "ayse", "Ayşe yoruldu, Mert borcunu ödemedi.");
     let id = says(store, "ayse", "Kahve 95 lira oldu.");
+    // Who said it is no secret, but the rest is.
+    let named = "Ayşe kahveyi 95 lira yaptı.";
     let text = "Kahve 95 lira, Mert ödemedi diye.";
     let heard = told(
         store,
         prices(),
         json!([open(id)]),
-        json!([one(text, id, true)]),
+        json!([one(text, id, true), one(named, id, true)]),
     );
-    assert_eq!(heard, [""; 0]);
+    assert_eq!(heard, [named]);
 }
 
 #[test]

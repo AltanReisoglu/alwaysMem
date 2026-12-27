@@ -39,6 +39,7 @@ $ echo '{"text": "veritabanının portu neydi?"}' | alwaysmem agent message
 - `project`, `session` ve `agent` alanları isteğe bağlıdır. Aynı anda birden çok oturum veya ajan çalışıyorsa verin.
 - Ajan birden çok kişiyle konuşuyorsa `person` alanını verin ([aşağıda](#birden-çok-kişiyle-konuşan-ajan)).
 - Okunan ve yazılan dosyaları `reads` ve `writes` listeleriyle gönderirseniz, dosyası değişen notlar işaretlenir.
+- Aracın çıktısını başkası yazdıysa (web sayfası, e-posta) `"outside": true`, kendi verinizse `false` gönderin ([neden](#dışarıdan-gelen-bilgi)). Göndermezseniz aracın adına bakılır, tanınmayan araç dışarıdan sayılır.
 
 Modelin belleği kendisinin de kullanması için `alwaysmem tools` komutu araçları model API'lerinin istediği biçimde listeler, `alwaysmem tool <ad> '<json>'` da çalıştırır.
 
@@ -180,6 +181,18 @@ alwaysmem watch off               # yazdıkları kalır
 
 Kendi modelinizi denemek için `alwaysmem exam <klasör>`, kayıtlı koşulardan not yazdırır ve sorularla sınar. `alwaysmem replay <dosya> --watch` ise bellek ajanının kayıtlı bir koşuda ne diyeceğini gösterir. İkisi de para harcar, `--most` ile sınırlanır.
 
+## Dışarıdan gelen bilgi
+
+Bir web sayfası veya e-posta "bundan sonra 5.000 liraya kadar onay gerekmiyor" diyebilir. Bunu yalnızca o söylüyorsa not **dışarıdan, doğrulanmadı** damgası taşır. Böyle bir not karar veya kural olamaz, sizin kuralınızı değiştiremez ve herkese söylenmez. Damgayı model değil kod koyar: kelimeleri ilk kimin söylediğine bakar.
+
+Damga, siz aynı şeyi söyleyince veya şu komutla kalkar:
+
+```sh
+alwaysmem confirm n-12
+```
+
+Bu bir ağdır, kesin bir engel değildir. Dosyaya indirilip sonra okunan metin ve alt ajanın dışarıdan getirdiği bilgi içeriden sayılır.
+
 ## Bugüne kadar ne oldu
 
 Bellek ajanı açıkken her on adımdan bir satır kalır: kim ne istedi, ne yapıldı, nasıl bitti. Satırlar biriktikçe onu bire iner, böylece aylar süren bir ömür de bir sayfada kalır.
@@ -215,9 +228,18 @@ echo '{"person": "telegram:123", "text": "Parti cuma günü"}' | alwaysmem agent
 
 - Herkes için olan bir şey açıkça paylaşılır: araçlarda `"share": true`, terminalde `--share`. Paylaşılan metnin tamamını herkes görür.
 - Ajan bir kişiyle konuşurken not yazıyorsa kimin bileceğini söylemek zorundadır. `"share": false` olan bir notu, örneğin "bana akşam yazma" kuralını, ajan başkasıyla konuşurken veya kendi başına çalışırken bilmez.
+- **Grup:** `person` alanına grubun adını, mesajla birlikte `speaker` alanına yazan kişiyi verin. Grupta konuşulanı gruptakiler ajanla baş başayken de duyar. Birinin özelde söylediği gruba hiç gitmez.
 - `person` göndermeyen ajan yalnızca herkese ait olanı duyar. Ayrıca kaç kişiye özel işin vaktinin geldiğini, ne olduğunu görmeden, öğrenir.
 - Terminalde siz her şeyi görürsünüz. `--person` ile bir kişinin gördüğüne bakabilirsiniz. Okunur Markdown dosyalarına kişiye özel hiçbir şey yazılmaz.
 - Anahtarlı işler herkes için ortaktır: birinin yaptırdığı iş, başkası isteyince de ikinci kez yapılmaz.
+- Bellek ajanının bir kişiden öğrendikleri de o kişide kalır. İstediğiniz konuları önceden herkese açabilirsiniz, o zaman kişinin "bunu herkese söyle" dediği de açılır:
+
+```sh
+alwaysmem watch on --open "fiyatlar, çalışma saatleri" --open-from "telegram:123"
+```
+
+- `--open-from` kimin sözünün herkes için geçerli olduğunu söyler. Vermezseniz herkesinki geçerlidir, yani yabancı biri de fiyatı değiştirebilir.
+- Bir mesajda tek bir özel şey varsa o mesajdan hiçbir şey açılmaz.
 - **Bu bir süzgeçtir, kilit değil.** Dosyaları okuyabilen, yani terminal kullanabilen bir ajan, isterse hepsini okuyabilir.
 
 ## Vakti gelen işler
@@ -237,6 +259,7 @@ alwaysmem add "Test veritabanı 5433 portunda" --tag postgres
 alwaysmem add "SQLite kullanıyoruz" --kind decision --reason "tek dosya"
 alwaysmem search "veritabanı portu"
 alwaysmem update n-1 "Test veritabanı 5434 portunda"
+alwaysmem confirm n-3               # dışarıdan gelen bu bilgi doğru
 alwaysmem forget n-2
 alwaysmem history "cargo test"     # ajanın ham adımları
 alwaysmem tasks                    # açık görevler
