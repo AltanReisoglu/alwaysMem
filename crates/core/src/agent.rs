@@ -39,8 +39,11 @@ pub struct Input {
     pub session: Option<String>,
     pub agent: Option<String>,
     /// Who the agent is talking with, if it talks with several people: a name or a number that stays the same. What it
-    /// learns from one of them is told to nobody else.
+    /// learns from one of them is told to nobody else. In a group it is the name of the group.
     pub person: Option<String>,
+    /// `message`: who of the group wrote it, by the name that `person` has when the agent talks with them alone. They
+    /// then also hear there what was said in the group. What they said alone is never told in the group.
+    pub speaker: Option<String>,
     /// `message`: what the user wrote. `end`: what the agent answered.
     pub text: Option<String>,
     pub tool: Option<String>,
@@ -105,6 +108,7 @@ impl Store {
             session: input.session,
             agent: input.agent,
             person,
+            speaker: people::name(input.speaker),
         };
         let run = context.run_number();
         let mut step = Step {

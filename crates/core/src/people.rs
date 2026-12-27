@@ -4,19 +4,22 @@
 //! the like, which only have what the listener may hear. Taking in the log has to read the tables themselves, since
 //! what is known can't depend on who asks.
 //!
+//! A group is a listener of its own. It hears what was said in the group, and so does everybody who has written there,
+//! also when they talk with the agent alone. The other way round nothing gets out.
+//!
 //! It keeps an agent from mixing people up. It is no lock: whoever can read the folder can read everything.
 
 use rusqlite::{Connection, params};
 
 use crate::error::Result;
-use crate::event::Ref;
+use crate::event::{Context, Ref};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum Listener {
     /// Whoever the memory belongs to. They get to see all of it.
     #[default]
     Owner,
-    /// An agent that is talking with this person, or with nobody in particular.
+    /// An agent that is talking with this person or group, or with nobody in particular.
     Person(Option<String>),
 }
 
@@ -43,8 +46,23 @@ pub(crate) fn listen(db: &Connection, listener: &Listener) -> Result<()> {
         Listener::Owner => (true, None),
         Listener::Person(name) => (false, name.as_deref()),
     };
-    db.prepare_cached("UPDATE temp.listener SET is_owner = ?1, name = ?2")?
-        .execute(params![is_owner, name])?;
+    db.prepare_cached("DELETE FROM temp.listener")?
+        .execute([])?;
+    db.prepare_cached(
+        "INSERT INTO temp.listener SELECT ?1, ?2 UNION SELECT 0, place FROM main.member WHERE person = ?2",
+    )?
+    .execute(params![is_owner, name])?;
+    Ok(())
+}
+
+/// Whoever writes in a group is one of those who hear what is said there.
+pub(crate) fn apply(db: &Connection, context: &Context) -> Result<()> {
+    if let (Some(place), Some(person)) = (&context.person, &context.speaker)
+        && place != person
+    {
+        db.prepare_cached("INSERT OR IGNORE INTO member VALUES (?1, ?2)")?
+            .execute([person, place])?;
+    }
     Ok(())
 }
 

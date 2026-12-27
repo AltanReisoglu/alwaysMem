@@ -378,3 +378,48 @@ fn claude_code_and_mcp_know_who_is_there() {
         assert_eq!(heard.contains("Hediye zümrüt olacak."), hears, "{heard}");
     }
 }
+
+#[test]
+fn a_group_hears_only_what_was_said_in_it() {
+    let mut it = bot();
+    let hears = |it: &mut Bot, person: Option<&str>, text: &str| {
+        let answer = it.agent(person, "wake", json!({"source": "startup"}));
+        let found = it.done(person, "recall", json!({"query": text}));
+        let history = it.done(person, "history", json!({"query": text}));
+        let all = format!("{answer}{found}{history}").to_lowercase();
+        all.contains(text)
+    };
+    let group = Some("grup:7");
+    it.agent(
+        group,
+        "message",
+        json!({"text": "Toplantı limanda.", "speaker": "ali"}),
+    );
+    it.agent(
+        group,
+        "message",
+        json!({"text": "Olur, limanda buluşalım.", "speaker": "veli"}),
+    );
+    it.done(
+        group,
+        "remember",
+        json!({"text": "Toplantı limanda.", "share": false}),
+    );
+    // What Ali said alone stays out of the group, although he is in it.
+    assert!(!hears(&mut it, group, SECRET));
+    assert!(!hears(&mut it, Some("veli"), SECRET));
+    for (person, wanted) in [
+        (group, true),
+        (Some("ali"), true),
+        (Some("veli"), true),
+        (Some("can"), false),
+        (Some("grup:8"), false),
+        (None, false),
+    ] {
+        assert_eq!(hears(&mut it, person, "limanda"), wanted, "{person:?}");
+    }
+    // And who is in it is known from the log.
+    fs::remove_file(it.data.path().join("view.sqlite")).unwrap();
+    assert!(hears(&mut it, Some("veli"), "limanda"));
+    assert!(!hears(&mut it, Some("can"), "limanda"));
+}

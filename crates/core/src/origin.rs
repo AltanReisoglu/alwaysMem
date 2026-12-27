@@ -362,6 +362,7 @@ mod tests {
             session: None,
             agent: None,
             person: None,
+            speaker: None,
             step: serde_json::from_value(step.clone()).unwrap(),
         };
         steps.map(step).collect()

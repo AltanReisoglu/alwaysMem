@@ -15,7 +15,7 @@ use crate::log::Position;
 use crate::{life, notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 11;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -33,6 +33,7 @@ CREATE INDEX event_subject ON event (subject) WHERE subject IS NOT NULL;
 CREATE INDEX event_project ON event (project, id);
 CREATE INDEX event_kind ON event (kind, id);
 CREATE INDEX event_run ON event (run, id) WHERE run IS NOT NULL;
+CREATE TABLE member (person TEXT, place TEXT, PRIMARY KEY (person, place)) WITHOUT ROWID;
 CREATE TABLE link (origin TEXT, kind TEXT, target TEXT, PRIMARY KEY (origin, kind, target)) WITHOUT ROWID;
 CREATE INDEX link_target ON link (target);
 CREATE VIRTUAL TABLE trace USING fts5(text);
@@ -310,6 +311,9 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
     let Some(body) = body else { return Ok(()) };
     match event.kind {
         Kind::Wake | Kind::Message | Kind::Before | Kind::After | Kind::End => {
+            if event.kind == Kind::Message {
+                people::apply(db, &body.context)?;
+            }
             trace::apply(db, event, body)?;
             watch::notice(db, event, body)
         }

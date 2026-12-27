@@ -79,6 +79,9 @@ pub struct Recorded {
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
+    /// Who of the group has written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     #[serde(flatten)]
     pub step: Step,
 }
@@ -97,7 +100,8 @@ impl Recorded {
             parts.push(format!("{tool}: {}", brief(&step.input, room / 2)));
         }
         if let Some(text) = &step.text {
-            parts.push(cut(text, room / 2));
+            let by = self.speaker.iter().map(|speaker| format!("{speaker}: "));
+            parts.push(by.collect::<String>() + &cut(text, room / 2));
         }
         if self.kind == Kind::After {
             let output = brief(&step.output, room / 2);
@@ -501,6 +505,7 @@ pub(crate) fn tell(
             session: body.context.session,
             agent: body.context.agent,
             person: body.context.person,
+            speaker: body.context.speaker,
             step,
         });
     }

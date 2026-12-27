@@ -211,10 +211,11 @@ struct Setting {
 /// A step for a model to read.
 pub(crate) fn show(step: &Recorded, room: usize) -> String {
     let what = &step.step;
-    let how = match (step.kind, step.ok) {
-        (Kind::Message, _) => "message",
-        (Kind::End, _) => "the agent answered",
-        (_, Some(false)) => "the agent did, and it failed",
+    let how = match (step.kind, step.ok, &step.speaker) {
+        (Kind::Message, _, Some(speaker)) => &format!("message from {speaker}"),
+        (Kind::Message, ..) => "message",
+        (Kind::End, ..) => "the agent answered",
+        (_, Some(false), _) => "the agent did, and it failed",
         _ => "the agent did",
     };
     let mut text = format!("[{}] {} {how}: ", step.id, local(step.at));

@@ -189,6 +189,7 @@ async fn tool(
                 session: who.session,
                 agent: who.agent,
                 person: person.filter(|person| !person.is_empty()),
+                ..Context::default()
             };
             let mut store = crate::open(Some(server.directory.clone()))?;
             store.set_listener(Listener::Person(context.person.clone()));

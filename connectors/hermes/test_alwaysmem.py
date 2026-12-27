@@ -157,7 +157,9 @@ class PluginTest(unittest.TestCase):
             self.assertNotIn("Friday", hermes.hears(party, session="h", platform="telegram", sender="1"))
             hermes.remembers("The group meets at the harbour", share=False)
             self.assertIn("harbour", hermes.hears("harbour?", session="i", platform="telegram", sender="3"))
-        self.assertNotIn("harbour", hermes.hears("harbour?", session="j", platform="telegram", sender="1"))
+        # Whoever writes in the group hears it alone too, and nobody else does.
+        self.assertIn("harbour", hermes.hears("harbour?", session="j", platform="telegram", sender="1"))
+        self.assertNotIn("harbour", hermes.hears("harbour?", session="m", platform="telegram", sender="4"))
         # What the owner allowed to be for everybody.
         hermes.hears("Hi", session="k", platform="telegram", sender="9")
         hermes.remembers("The office is closed in August")

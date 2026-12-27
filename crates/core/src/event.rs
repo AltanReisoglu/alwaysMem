@@ -237,9 +237,13 @@ pub struct Context {
     /// The name of the agent, when several share a project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
-    /// Who the agent is talking with, when there are several people: a name or a number that stays the same.
+    /// Who the agent is talking with, when there are several people: a name or a number that stays the same. It can
+    /// also stand for a group.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
+    /// Who of the group has written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
 }
 
 impl Context {

@@ -50,6 +50,8 @@ class Talk:
     agent: str | None
     person: str | None
     folder: str
+    # Who writes, if `person` is a group.
+    speaker: str | None = None
     is_awake: bool = False
     # The summary that stands for what was cut from the context.
     summary: int | None = None
@@ -95,6 +97,7 @@ class Memory:
                 self.talks[session_id] = talk
             if not parent:
                 talk.person = self.person(platform, sender_id)
+                talk.speaker = self.speaker(talk.person, platform, sender_id)
             # A script of the agent calls tools without saying which session it belongs to.
             self.talks[task_id or session_id] = talk
             self.talks.move_to_end(session_id)
@@ -111,7 +114,8 @@ class Memory:
         # What a subagent hears comes from another agent, and not from the user.
         if talk is None or talk.agent:
             return None
-        return context([self.moment(talk, "message", text=words(user_message))["context"]])
+        said = self.moment(talk, "message", text=words(user_message), speaker=talk.speaker)
+        return context([said["context"]])
 
     def look_for_cut(self, session_id="", turn_id="", conversation_history=None, **_):
         """Hermes doesn't say when it cuts the context. But then there is a new summary in it."""
@@ -210,6 +214,12 @@ class Memory:
             name = person = f"{platform}:{sender or chat or 'unknown'}"
         person = self.people.get(name, person)
         return str(person) if person else None
+
+    def speaker(self, person, platform, sender):
+        """Who of a group writes, by the name that they have when they write alone. What the group hears, they hear."""
+        name = f"{platform}:{sender}"
+        name = self.people.get(name, name)
+        return str(name) if person and sender and name and str(name) != person else None
 
     def wake_up(self, talk, source):
         answer = self.moment(talk, "wake", source=source, room=ROOM_OF_A_SUBAGENT if talk.agent else None)

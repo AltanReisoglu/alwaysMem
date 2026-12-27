@@ -618,6 +618,7 @@ fn read_news(row: &rusqlite::Row) -> rusqlite::Result<(String, u64, Context)> {
         session: row.get(3)?,
         agent: row.get(4)?,
         person: row.get(5)?,
+        ..Context::default()
     };
     Ok((row.get(0)?, row.get(1)?, context))
 }
