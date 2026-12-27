@@ -46,7 +46,7 @@ impl Server {
         description = "Correct a note that changed or was wrong. The new text gets a new number, and the old one stays behind it. If a note says `look again` and still holds, send its text once more with the step that shows it as the source."
     )]
     fn update(&self, Parameters(input): Parameters<tools::Update>) -> Answer {
-        self.run(|store, _| tools::update(store, input))
+        self.run(|store, context| tools::update(store, context, input))
     }
 
     #[tool(

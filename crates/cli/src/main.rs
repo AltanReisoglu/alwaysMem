@@ -13,8 +13,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use alwaysmem_core::{
-    Author, Context, EraseRequest, Hints, Input, JobState, Moment, NewNote, NoteKind, Ref, Rule,
-    Scope, Store, clock, ontology,
+    Author, Context, EraseRequest, Hints, Input, JobState, Listener, Moment, NewNote, NoteKind,
+    Ref, Rule, Scope, Store, clock, ontology,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -33,6 +33,10 @@ struct Arguments {
     /// The project [default: the Git repository or folder that we are in]
     #[arg(long, env = "ALWAYSMEM_PROJECT", global = true)]
     project: Option<String>,
+    /// Who an agent is talking with, if it talks with several people. Without it, agents only hear what is for
+    /// everybody, and you see everything
+    #[arg(long, env = "ALWAYSMEM_PERSON", global = true)]
+    person: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -59,6 +63,9 @@ enum Command {
         /// Keep it out of the files that are made for reading
         #[arg(long)]
         private: bool,
+        /// Tell it to everybody, and not just to `--person`
+        #[arg(long)]
+        share: bool,
     },
     /// Find notes of this project and global ones
     Search {
@@ -195,14 +202,19 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     let open = || open(directory);
     // The hooks and `agent` answer even if the memory can't be opened.
     if matches!(arguments.command, Command::Hook) {
-        if let Some(answer) = hook::answer(open, arguments.project, &standard_input()?) {
+        if let Some(answer) = hook::answer(
+            open,
+            arguments.project,
+            arguments.person,
+            &standard_input()?,
+        ) {
             println!("{answer}");
         }
         return Ok(ExitCode::SUCCESS);
     }
     let project = arguments.project.or_else(|| project_at(None));
     match arguments.command {
-        Command::Agent { moment } => return agent(open, project, moment),
+        Command::Agent { moment } => return agent(open, project, arguments.person, moment),
         Command::Tools => {
             println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
             return Ok(ExitCode::SUCCESS);
@@ -224,8 +236,16 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     }
     let context = Context {
         project,
+        person: arguments
+            .person
+            .filter(|person| !person.trim().is_empty())
+            .map(|person| person.trim().to_owned()),
         ..Context::default()
     };
+    let is_agent = matches!(arguments.command, Command::Tool { .. } | Command::Serve);
+    if is_agent || context.person.is_some() {
+        store.set_listener(Listener::Person(context.person.clone()));
+    }
     let scope = |all| {
         if all {
             Scope::Everything
@@ -243,6 +263,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             tags,
             global,
             private,
+            share,
         } => {
             let note = NewNote {
                 text,
@@ -255,12 +276,16 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
                 when,
                 tags,
                 private,
+                share,
                 ..NewNote::default()
             };
-            let everywhere = Context::default();
-            let context = if global { &everywhere } else { &context };
-            let added = store.add(context, Author::User, note)?;
-            println!("{}", tools::added(added)?.text);
+            let mut context = context;
+            if global {
+                context.project = None;
+            }
+            let person = context.person.as_deref().filter(|_| !share);
+            let added = store.add(&context, Author::User, note)?;
+            println!("{}", tools::added(added, person)?.text);
         }
         Command::Search { query, limit, all } => {
             println!("{}", show::notes(&store.search(&query, scope(all), limit)?));
@@ -370,6 +395,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
 fn agent(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
+    person: Option<String>,
     moment: MomentArgument,
 ) -> Result<ExitCode> {
     let moment = match moment {
@@ -383,6 +409,7 @@ fn agent(
     let answer = || -> Result<Value> {
         let mut input: Input = serde_json::from_value(read_json(&text)?)?;
         input.project = input.project.or(project);
+        input.person = input.person.or(person);
         let mut store = open()?;
         let mut answer = serde_json::to_value(store.moment(moment, input)?)?;
         if matches!(moment, Moment::Wake | Moment::End) {

@@ -15,6 +15,7 @@ use crate::error::{Error, Result};
 use crate::event::{Body, Draft, Envelope, Kind, Ref};
 use crate::import;
 use crate::log::{Line, Log, Position, lock};
+use crate::people::{self, Listener};
 use crate::trace::{self, Recorded};
 use crate::view::{self, View};
 
@@ -35,6 +36,7 @@ pub struct Store {
     view: View,
     clock: Clock,
     pub(crate) hints: Hints,
+    pub(crate) listener: Listener,
 }
 
 impl Store {
@@ -54,6 +56,7 @@ impl Store {
             directory,
             clock,
             hints: Hints::default(),
+            listener: Listener::default(),
         };
         store.catch_up()?;
         drop(lock);
@@ -69,6 +72,26 @@ impl Store {
         (self.clock)()
     }
 
+    /// Everything that is asked from now on is asked by them. By default it is the owner, who may hear everything.
+    pub fn set_listener(&mut self, listener: Listener) {
+        self.listener = match listener {
+            Listener::Person(person) => Listener::Person(people::name(person)),
+            owner => owner,
+        };
+    }
+
+    /// Does something for somebody else in between.
+    pub(crate) fn listening<T>(
+        &mut self,
+        listener: Listener,
+        what: impl FnOnce(&mut Store) -> Result<T>,
+    ) -> Result<T> {
+        let before = std::mem::replace(&mut self.listener, listener);
+        let done = what(self);
+        self.listener = before;
+        done
+    }
+
     /// The places in the log that can't be read. They are skipped, and stay in the files.
     pub fn damaged(&mut self) -> Result<Vec<String>> {
         self.read(|db| {
@@ -82,9 +105,11 @@ impl Store {
     pub(crate) fn read<T>(&mut self, query: impl Fn(&Connection) -> Result<T>) -> Result<T> {
         let _lock = lock(&self.directory)?;
         self.catch_up()?;
+        people::listen(&self.view.db, &self.listener)?;
         match query(&self.view.db) {
             Err(error) if error.is_broken_view() => {
                 self.rebuild()?;
+                people::listen(&self.view.db, &self.listener)?;
                 query(&self.view.db)
             }
             other => other,
@@ -97,6 +122,7 @@ impl Store {
         self.catch_up()?;
         self.log.repair(self.view.progress()?.1)?;
         self.catch_up()?;
+        people::listen(&self.view.db, &self.listener)?;
         Ok(Writer {
             store: self,
             _lock: lock,
@@ -330,7 +356,7 @@ impl Writer<'_> {
         };
         let there: bool = self
             .db()
-            .prepare_cached("SELECT count(*) FROM event WHERE id = ?1 AND content IS NOT NULL AND id NOT IN erased")?
+            .prepare_cached("SELECT count(*) FROM heard_event WHERE id = ?1 AND content IS NOT NULL AND id NOT IN erased")?
             .query_row([number], |row| row.get(0))?;
         if there {
             Ok(number)

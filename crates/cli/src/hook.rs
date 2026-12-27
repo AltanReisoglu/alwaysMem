@@ -51,9 +51,10 @@ struct Event {
 pub fn answer(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
+    person: Option<String>,
     input: &str,
 ) -> Option<String> {
-    match try_answer(open, project, input) {
+    match try_answer(open, project, person, input) {
         Ok(answer) => answer.map(|answer| answer.to_string()),
         Err(error) => Some(
             json!({"systemMessage": format!("alwaysmem: the memory isn't working, so this goes on without it: {error}")})
@@ -65,6 +66,7 @@ pub fn answer(
 fn try_answer(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
+    person: Option<String>,
     input: &str,
 ) -> Result<Option<Value>> {
     let event: Event = serde_json::from_str(input)?;
@@ -73,6 +75,7 @@ fn try_answer(
         project: project.or_else(|| project_at(event.cwd.map(Into::into))),
         session: event.session_id,
         agent: event.agent_id,
+        person,
         ..Input::default()
     };
     let moment = match name.as_str() {
@@ -99,6 +102,7 @@ fn try_answer(
                 project: input.project,
                 session: input.session,
                 agent: input.agent,
+                person: input.person,
                 call: event.tool_use_id,
                 ..tool_step(&tool, &event.tool_input, is_over)
             };

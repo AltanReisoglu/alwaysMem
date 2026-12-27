@@ -62,6 +62,9 @@ pub struct NewNote {
     /// Keep it out of the files that are made for reading.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// Tell it to everybody, and not just to the person who the agent is talking with.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share: bool,
     /// For a note that is older than its place here. By default both are now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
@@ -100,6 +103,9 @@ pub struct Note {
     pub look_again: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// The only person who gets to hear it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub belongs_to: Option<String>,
 }
 
 impl NewNote {
@@ -179,8 +185,9 @@ impl Store {
         let same: Option<u64> = writer
             .db()
             .query_row(
-                "SELECT id FROM note WHERE state = 'active' AND text = ?1 AND project IS ?2",
-                params![note.text, context.project],
+                "SELECT id FROM note WHERE state = 'active' AND text = ?1 AND project IS ?2
+                 AND (person IS NULL OR person = ?3) ORDER BY person IS NOT NULL",
+                params![note.text, context.project, context.person],
                 |row| row.get(0),
             )
             .optional()?;
@@ -188,10 +195,12 @@ impl Store {
             None => (note, None),
             Some(old) => {
                 let before = current(writer.db(), old)?;
-                if note.when.is_none() || note.when == before.when {
+                let is_tied = note.when.is_some() && note.when != before.when;
+                let is_shared = note.share && before.belongs_to.is_some();
+                if !is_tied && !is_shared {
                     return Ok(Added::Existing(old));
                 }
-                // The same rule, but now it goes with a step.
+                // The same text, but now it goes with a step or is for everybody.
                 (note.or(before), Some(old))
             }
         };
@@ -214,6 +223,7 @@ impl Store {
         }
         let context = Context {
             project: before.project.clone(),
+            person: before.belongs_to.clone(),
             ..Context::default()
         };
         let note = checked(note.or(before))?;
@@ -280,7 +290,7 @@ impl Store {
     pub fn withdrawn(&mut self) -> Result<Vec<Note>> {
         self.read(|db| {
             let mut statement =
-                db.prepare("SELECT note FROM note WHERE state = 'withdrawn' ORDER BY id")?;
+                db.prepare("SELECT note FROM heard_note WHERE state = 'withdrawn' ORDER BY id")?;
             let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
             rows.map(|row| read_note(&row?)).collect()
         })
@@ -323,7 +333,7 @@ pub(crate) fn search_notes(
     scores.sort_by(|(x, a), (y, b)| b.total_cmp(a).then(y.cmp(x)));
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
-        "SELECT note FROM note WHERE id = ?1 AND state = 'active'
+        "SELECT note FROM heard_note WHERE id = ?1 AND state = 'active'
          AND (?2 OR project IS NULL OR project IS ?3)",
     )?;
     let mut found = Vec::new();
@@ -344,7 +354,7 @@ pub(crate) fn search_notes(
 pub(crate) fn latest(db: &Connection, scope: Scope, limit: usize) -> Result<Vec<Note>> {
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
-        "SELECT note FROM note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
+        "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
          ORDER BY updated_at DESC, id DESC LIMIT ?3",
     )?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -355,7 +365,7 @@ pub(crate) fn latest(db: &Connection, scope: Scope, limit: usize) -> Result<Vec<
 /// The notes that are told again before a step.
 pub(crate) fn with_steps(db: &Connection, project: Option<&str>) -> Result<Vec<Note>> {
     let mut statement = db.prepare_cached(
-        "SELECT note FROM note WHERE goes_with IS NOT NULL AND state = 'active'
+        "SELECT note FROM heard_note WHERE goes_with IS NOT NULL AND state = 'active'
          AND (project IS NULL OR project IS ?1) ORDER BY id",
     )?;
     let rows = statement.query_map([project], |row| row.get::<_, String>(0))?;
@@ -382,7 +392,7 @@ pub(crate) fn current(db: &Connection, what: Ref) -> Result<Note> {
         return Error::invalid(format!("{what} is no note. Notes look like n-12"));
     };
     let row: Option<(String, Option<u64>, String)> = db
-        .prepare_cached("SELECT state, replaced_by, note FROM note WHERE id = ?1")?
+        .prepare_cached("SELECT state, replaced_by, note FROM heard_note WHERE id = ?1")?
         .query_row([number], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
         .optional()?;
     match row {
@@ -456,6 +466,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 reports: Vec::new(),
                 look_again: None,
                 private: event.private,
+                belongs_to: body.context.person.clone().filter(|_| !new.share),
             };
             let erased = view::erased(db)?;
             let gone =
@@ -505,7 +516,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
 fn insert(db: &Connection, id: u64, event: u64, note: &Note, withdrawn: bool) -> Result<()> {
     let words = words(&note.searchable());
     db.prepare_cached(
-        "INSERT OR REPLACE INTO note VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
+        "INSERT OR REPLACE INTO note VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12)",
     )?
     .execute(params![
         id,
@@ -519,6 +530,7 @@ fn insert(db: &Connection, id: u64, event: u64, note: &Note, withdrawn: bool) ->
         note.updated_at,
         to_json(note),
         note.when,
+        note.belongs_to,
     ])?;
     if withdrawn {
         return Ok(());

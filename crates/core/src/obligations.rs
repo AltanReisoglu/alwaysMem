@@ -18,7 +18,7 @@ use crate::notes::Scope;
 use crate::ontology::LinkKind;
 use crate::store::{Store, Writer};
 
-use crate::{command, redact, view};
+use crate::{command, people, redact, view};
 
 /// A shorter pattern would stop steps that it wasn't meant for.
 const LEAST_PATTERN: usize = 8;
@@ -110,6 +110,9 @@ pub struct NewObligation {
     pub matches: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task: Option<Ref>,
+    /// True to tell it to everybody. By default only the person you are talking with hears of it, if there are several.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub share: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -137,6 +140,9 @@ pub struct Obligation {
     pub(crate) missed_until: u64,
     #[serde(skip)]
     pub(crate) private: bool,
+    /// The only person who gets to hear of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belongs_to: Option<String>,
     #[serde(flatten)]
     pub what: NewObligation,
 }
@@ -180,6 +186,12 @@ pub struct Job {
     pub state: JobState,
     pub at: u64,
     pub what: Option<String>,
+    /// The only person who gets to hear what it is about.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belongs_to: Option<String>,
+    /// It belongs to somebody else than who is listening. All that they hear is that it can't happen twice.
+    #[serde(skip)]
+    pub is_foreign: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -204,6 +216,9 @@ pub struct Due {
     pub unknown: bool,
     /// How many earlier times passed without anybody there.
     pub missed: usize,
+    /// The person to wake up for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belongs_to: Option<String>,
 }
 
 impl Store {
@@ -243,6 +258,7 @@ impl Store {
         note: Option<String>,
     ) -> Result<()> {
         let mut writer = self.write()?;
+        check_owner(writer.db(), &id.to_string())?;
         let old = one(writer.db(), id)?;
         if !old.open {
             return Error::invalid(format!("{id} is closed already"));
@@ -274,6 +290,7 @@ impl Store {
         again: bool,
     ) -> Result<Begin> {
         let mut writer = self.write()?;
+        check_owner(writer.db(), key)?;
         begin(&mut writer, context, by, key, what, again)
     }
 
@@ -290,14 +307,16 @@ impl Store {
         if let Some(source) = source {
             writer.known_event(source)?;
         }
+        check_owner(writer.db(), key)?;
         finish(&mut writer, context, by, key, state, source)
     }
 
     pub fn job(&mut self, context: &Context, key: &str) -> Result<Option<Job>> {
         let now = self.now();
         self.read(|db| {
+            check_owner(db, key)?;
             let (key, _, project) = resolve(db, context.project.as_deref(), key, now)?;
-            job(db, project.as_deref(), &key)
+            heard_job(db, project.as_deref(), &key)
         })
     }
 
@@ -487,13 +506,23 @@ fn resolve(
     ))
 }
 
-/// The key of the job that a step does, going by its input.
+/// Fails if this is the number of something that whoever is listening can't know of.
+pub(crate) fn check_owner(db: &Connection, key: &str) -> Result<()> {
+    let number = key.trim().split('/').next().unwrap_or_default();
+    match number.parse::<Ref>() {
+        Ok(id) if people::is_kept(db, id)? => Err(Error::NotFound(id)),
+        _ => Ok(()),
+    }
+}
+
+/// The key of the job that a step does, going by its input, and whether that is one of somebody else. A job must not
+/// happen twice, whoever asks for it.
 pub(crate) fn key_for(
     db: &Connection,
     project: Option<&str>,
     input: &Value,
     now: u64,
-) -> Result<Option<String>> {
+) -> Result<Option<(String, bool)>> {
     let patterns: Vec<(u64, String)> = db
         .prepare_cached(
             "SELECT id, matches FROM obligation WHERE matches IS NOT NULL AND project IS ?1
@@ -506,8 +535,9 @@ pub(crate) fn key_for(
             continue;
         }
         // A schedule whose first time hasn't come has no key yet, and stops nothing.
-        if let Ok((key, _, _)) = resolve(db, project, &Ref::Obligation(id).to_string(), now) {
-            return Ok(Some(key));
+        let id = Ref::Obligation(id);
+        if let Ok((key, _, _)) = resolve(db, project, &id.to_string(), now) {
+            return Ok(Some((key, people::is_kept(db, id)?)));
         }
     }
     Ok(None)
@@ -517,7 +547,7 @@ pub(crate) fn key_for(
 pub(crate) fn check(writer: &Writer, project: Option<&str>, key: &str) -> Result<Begin> {
     check_key(key)?;
     let (key, _, project) = resolve(writer.db(), project, key, writer.now())?;
-    Ok(match job(writer.db(), project.as_deref(), &key)? {
+    Ok(match heard_job(writer.db(), project.as_deref(), &key)? {
         Some(job) if job.state == JobState::Done => Begin::Done(job),
         Some(job) if job.state != JobState::NotDone => Begin::Unknown(job),
         _ => Begin::Go(key),
@@ -594,7 +624,7 @@ fn finish(
         ..context.clone()
     };
     save(writer, &context, by, owner, &key, state, None, source)?;
-    job(writer.db(), project.as_deref(), &key)?
+    heard_job(writer.db(), project.as_deref(), &key)?
         .ok_or_else(|| Error::Invalid(format!("the key {key:?} was lost")))
 }
 
@@ -620,10 +650,26 @@ fn save(
 fn job(db: &Connection, project: Option<&str>, key: &str) -> Result<Option<Job>> {
     Ok(db
         .prepare_cached(
-            "SELECT key, project, state, at, what FROM job WHERE project = ?1 AND key = ?2",
+            "SELECT key, project, state, at, what, person FROM job WHERE project = ?1 AND key = ?2",
         )?
         .query_row([project.unwrap_or(""), key], read_job)
         .optional()?)
+}
+
+/// The same without what whoever is listening may not hear.
+pub(crate) fn heard_job(db: &Connection, project: Option<&str>, key: &str) -> Result<Option<Job>> {
+    let Some(mut job) = job(db, project, key)? else {
+        return Ok(None);
+    };
+    let is_heard: bool = db
+        .prepare_cached("SELECT EXISTS (SELECT 1 FROM heard_job WHERE project = ?1 AND key = ?2)")?
+        .query_row([project.unwrap_or(""), key], |row| row.get(0))?;
+    if !is_heard {
+        job.is_foreign = true;
+        job.what = None;
+        job.belongs_to = None;
+    }
+    Ok(Some(job))
 }
 
 fn read_job(row: &rusqlite::Row) -> rusqlite::Result<Job> {
@@ -634,6 +680,8 @@ fn read_job(row: &rusqlite::Row) -> rusqlite::Result<Job> {
         state: JobState::read(&row.get::<_, String>(2)?),
         at: row.get(3)?,
         what: row.get(4)?,
+        belongs_to: row.get(5)?,
+        is_foreign: false,
     })
 }
 
@@ -642,7 +690,7 @@ pub(crate) fn one(db: &Connection, id: Ref) -> Result<Obligation> {
         return Error::invalid(format!("{id} is no obligation. They look like y-12"));
     };
     db.prepare_cached(
-        "SELECT id, project, created_at, open, missed_until, private, obligation FROM obligation WHERE id = ?1",
+        "SELECT id, project, created_at, open, missed_until, private, obligation, person FROM obligation WHERE id = ?1",
     )?
     .query_row([number], read_row)
     .optional()?
@@ -652,7 +700,7 @@ pub(crate) fn one(db: &Connection, id: Ref) -> Result<Obligation> {
 pub(crate) fn all(db: &Connection, scope: Scope, only_open: bool) -> Result<Vec<Obligation>> {
     let (everywhere, project) = scope.parts();
     let mut statement = db.prepare_cached(
-        "SELECT id, project, created_at, open, missed_until, private, obligation FROM obligation
+        "SELECT id, project, created_at, open, missed_until, private, obligation, person FROM heard_obligation
          WHERE (open OR NOT ?1) AND (?2 OR project IS NULL OR project IS ?3) ORDER BY id",
     )?;
     let rows = statement.query_map(params![only_open, everywhere, project], read_row)?;
@@ -668,6 +716,7 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Obligation> {
         open: row.get(3)?,
         missed_until: row.get(4)?,
         private: row.get(5)?,
+        belongs_to: row.get(7)?,
         what: serde_json::from_str(&json).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 6,
@@ -713,6 +762,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                     since,
                     unknown: matches!(state, Some(JobState::Planned | JobState::Unknown)),
                     missed,
+                    belongs_to: obligation.belongs_to.clone(),
                 });
             }
         } else if let Some(due) = &what.due {
@@ -725,13 +775,14 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                     since: time,
                     unknown: false,
                     missed: 0,
+                    belongs_to: obligation.belongs_to.clone(),
                 });
             }
         }
     }
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
-        "SELECT key, project, state, at, what FROM job WHERE state IN ('planned', 'unknown')
+        "SELECT key, project, state, at, what, person FROM heard_job WHERE state IN ('planned', 'unknown')
          AND (?1 OR project = '' OR project = ?2) ORDER BY at",
     )?;
     let jobs = statement.query_map(params![all, project.unwrap_or("")], read_job)?;
@@ -745,6 +796,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                 since: job.at,
                 unknown: true,
                 missed: 0,
+                belongs_to: job.belongs_to,
             });
         }
     }
@@ -795,7 +847,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     )?;
                 }
                 db.prepare_cached(
-                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6)",
+                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6, ?7)",
                 )?
                 .execute(params![
                     id,
@@ -804,6 +856,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                     event.at,
                     new.matches,
                     serde_json::to_string(&new).expect("an obligation is strings"),
+                    body.context.person.as_ref().filter(|_| !new.share),
                 ])?;
             }
             Ok(Change::Close { how, .. }) => {
@@ -826,36 +879,43 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
             let (Some(key), Some(state)) = (data["job"].as_str(), data["state"].as_str()) else {
                 return bad();
             };
-            let project = body.context.project.as_deref();
             let state = JobState::read(state);
-            set_job(db, event, project, key, owner, state, data["what"].as_str())?;
+            let what = data["what"].as_str();
+            set_job(db, event, &body.context, key, owner, state, what)?;
         }
         _ => {}
     }
     Ok(())
 }
 
+/// The job belongs to whoever its obligation belongs to, and else to whoever asked for it first.
 fn set_job(
     db: &Connection,
     event: &Envelope,
-    project: Option<&str>,
+    context: &Context,
     key: &str,
     owner: Option<Ref>,
     state: JobState,
     what: Option<&str>,
 ) -> Result<()> {
     db.prepare_cached(
-        "INSERT INTO job (project, key, state, at, event, what) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+        "INSERT INTO job (project, key, state, at, event, what, person) VALUES (?1, ?2, ?3, ?4, ?5, ?6,
+         CASE WHEN ?7 IS NULL THEN ?8 ELSE (SELECT person FROM obligation WHERE id = ?7) END)
          ON CONFLICT DO UPDATE SET state = excluded.state, at = excluded.at, event = excluded.event,
          what = coalesce(excluded.what, what)",
     )?
     .execute(params![
-        project.unwrap_or(""),
+        context.project.as_deref().unwrap_or(""),
         key,
         state.name(),
         event.at,
         event.id,
-        what
+        what,
+        match owner {
+            Some(Ref::Obligation(id)) => Some(id),
+            _ => None,
+        },
+        context.person,
     ])?;
     if let Some(Ref::Obligation(id)) = owner {
         // A job is settled with its key. A schedule goes on.
@@ -872,14 +932,19 @@ fn set_job(
 pub(crate) fn settle(
     db: &Connection,
     event: &Envelope,
-    project: Option<&str>,
+    context: &Context,
     key: &str,
     what: Option<&str>,
 ) -> Result<()> {
+    let project = context.project.as_deref();
     let Ok((key, owner, project)) = resolve(db, project, key, event.at) else {
         return Ok(()); // What it belonged to was erased.
     };
-    let project = project.as_deref();
+    let context = Context {
+        project,
+        ..context.clone()
+    };
+    let project = context.project.as_deref();
     let state = match (event.kind, event.ok) {
         (Kind::Before, _) => JobState::Planned,
         (_, Some(true)) => JobState::Done,
@@ -897,7 +962,7 @@ pub(crate) fn settle(
     } else {
         what
     };
-    set_job(db, event, project, &key, owner, state, what)
+    set_job(db, event, &context, &key, owner, state, what)
 }
 
 #[cfg(test)]

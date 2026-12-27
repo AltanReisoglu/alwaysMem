@@ -225,18 +225,26 @@ pub struct Context {
     /// The name of the agent, when several share a project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Who the agent is talking with, when there are several people: a name or a number that stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
 }
 
 impl Context {
     /// What keeps the steps of one run apart from those of others.
     pub(crate) fn run(&self) -> String {
         let part = |part: &Option<String>| part.clone().unwrap_or_default();
-        format!(
+        let mut run = format!(
             "{}\n{}\n{}",
             part(&self.project),
             part(&self.session),
             part(&self.agent)
-        )
+        );
+        if let Some(person) = &self.person {
+            run.push('\n');
+            run.push_str(person);
+        }
+        run
     }
 
     /// The same, in less room.

@@ -14,7 +14,7 @@ use crate::search::{fold, wanted};
 use crate::store::{Store, floor};
 use crate::view::{self, link};
 use crate::{Scope, clock};
-use crate::{notes, obligations};
+use crate::{notes, obligations, people};
 
 /// More text than this of one step isn't searched.
 const MOST_SEARCHED: usize = 64 * 1024;
@@ -50,6 +50,9 @@ pub struct Step {
     /// It does nothing outside of the project, and if it writes nothing, nothing at all.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub harmless: bool,
+    /// The job is one of somebody else, so its key isn't told again.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_foreign: bool,
 }
 
 /// A step as it is told again.
@@ -66,6 +69,8 @@ pub struct Recorded {
     pub session: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     #[serde(flatten)]
     pub step: Step,
 }
@@ -218,8 +223,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
     }
 
     if let Some(key) = &step.key {
-        let project = body.context.project.as_deref();
-        obligations::settle(db, event, project, key, step.tool.as_deref())?;
+        obligations::settle(db, event, &body.context, key, step.tool.as_deref())?;
     }
 
     // Where did the values in this input come from?
@@ -282,8 +286,10 @@ pub(crate) fn open_step(db: &Connection, run: &str, step: &Step) -> Result<Optio
 
 /// Steps that began in this project and never got a result, oldest first.
 pub(crate) fn unfinished(db: &Connection, project: Option<&str>) -> Result<Vec<u64>> {
-    let mut statement =
-        db.prepare_cached("SELECT event FROM open_step WHERE project IS ?1 ORDER BY event")?;
+    let mut statement = db.prepare_cached(
+        "SELECT event FROM open_step JOIN heard_event ON heard_event.id = event
+         WHERE open_step.project IS ?1 ORDER BY event",
+    )?;
     let rows = statement.query_map([project], |row| row.get(0))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
@@ -344,15 +350,16 @@ impl Store {
             let read = |row: &rusqlite::Row| row.get(0);
             let ids = if terms.is_empty() {
                 db.prepare_cached(
-                    "SELECT id FROM event WHERE kind IN ('message', 'before', 'after', 'end')
+                    "SELECT id FROM heard_event WHERE kind IN ('message', 'before', 'after', 'end')
                      AND (?1 OR project IS ?2) ORDER BY id DESC LIMIT ?3",
                 )?
                 .query_map(params![all, project, most], read)?
                 .collect::<rusqlite::Result<_>>()
             } else {
                 db.prepare_cached(
-                    "SELECT event.id FROM trace JOIN event ON event.id = trace.rowid
-                     WHERE trace MATCH ?4 AND (?1 OR project IS ?2) ORDER BY trace.rank, event.id DESC LIMIT ?3",
+                    "SELECT heard_event.id FROM trace JOIN heard_event ON heard_event.id = trace.rowid
+                     WHERE trace MATCH ?4 AND (?1 OR project IS ?2)
+                     ORDER BY trace.rank, heard_event.id DESC LIMIT ?3",
                 )?
                 .query_map(params![all, project, most, terms.join(" OR ")], read)?
                 .collect::<rusqlite::Result<_>>()
@@ -381,7 +388,20 @@ impl Store {
             )?;
             let rows =
                 statement.query_map([what], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
+            let mut links: Vec<(String, String, String)> = rows.collect::<rusqlite::Result<_>>()?;
+            let mut kept = HashSet::new();
+            for name in links
+                .iter()
+                .flat_map(|(origin, _, target)| [origin, target])
+            {
+                if let Ok(what) = name.parse()
+                    && people::is_kept(db, what)?
+                {
+                    kept.insert(name.clone());
+                }
+            }
+            links.retain(|(origin, _, target)| !kept.contains(origin) && !kept.contains(target));
+            Ok(links)
         })
     }
 }
@@ -391,7 +411,7 @@ type Row = (u64, u64, String, Option<bool>, Option<String>);
 /// What the view knows about these steps, and the texts that must not be told again.
 pub(crate) fn find(db: &Connection, ids: &[u64]) -> Result<(Vec<Row>, HashSet<String>)> {
     let mut statement = db.prepare_cached(
-        "SELECT id, at, kind, ok, content FROM event WHERE id = ?1
+        "SELECT id, at, kind, ok, content FROM heard_event WHERE id = ?1
          AND kind IN ('wake', 'message', 'before', 'after', 'end')",
     )?;
     let mut rows = Vec::new();
@@ -429,6 +449,10 @@ pub(crate) fn tell(
         if repeats(&body.data, &hidden) {
             continue;
         }
+        let mut step: Step = serde_json::from_value(body.data).unwrap_or_default();
+        if step.is_foreign {
+            step.key = None;
+        }
         found.push(Recorded {
             id: Ref::Event(id),
             at,
@@ -437,7 +461,8 @@ pub(crate) fn tell(
             project: body.context.project,
             session: body.context.session,
             agent: body.context.agent,
-            step: serde_json::from_value(body.data).unwrap_or_default(),
+            person: body.context.person,
+            step,
         });
     }
     Ok(found)

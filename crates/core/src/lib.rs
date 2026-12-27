@@ -17,6 +17,7 @@ mod notes;
 mod obligations;
 pub mod ontology;
 mod packet;
+mod people;
 mod preferences;
 pub mod redact;
 mod reflex;
@@ -38,6 +39,7 @@ pub use obligations::{
     Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,
 };
 pub use packet::{DEFAULT_ROOM, describe_task};
+pub use people::Listener;
 pub use reflex::{Hint, Rule};
 pub use rules::Preference;
 pub use store::{MEMORY_VERSION, Store};

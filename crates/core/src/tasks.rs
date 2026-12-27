@@ -14,7 +14,7 @@ use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::notes::Scope;
 use crate::ontology::LinkKind;
 use crate::store::{Store, Writer};
-use crate::view;
+use crate::{people, view};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -110,6 +110,9 @@ pub struct TaskChange {
     pub settings: BTreeMap<String, String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed: Option<Closed>,
+    /// True to tell the task to everybody. By default only the person you are talking with hears of it, if there are several.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub share: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -143,6 +146,9 @@ pub struct StoredTask {
     pub last_event: u64,
     #[serde(skip)]
     pub private: bool,
+    /// The only person who gets to hear of it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub belongs_to: Option<String>,
     #[serde(flatten)]
     pub task: Task,
 }
@@ -213,10 +219,11 @@ impl Store {
         let mut writer = self.write()?;
         let (id, mut now, context) = match task {
             Some(id) => {
-                let old = stored(writer.db(), id)?;
+                let old = heard(writer.db(), id)?;
                 // It stays where it began, even if the agent works on it from elsewhere.
                 let context = Context {
                     project: old.project.clone(),
+                    person: old.belongs_to.clone().or_else(|| context.person.clone()),
                     ..context.clone()
                 };
                 (id, old.task, context)
@@ -246,7 +253,7 @@ impl Store {
     }
 
     pub fn task(&mut self, id: Ref) -> Result<StoredTask> {
-        self.read(|db| stored(db, id))
+        self.read(|db| heard(db, id))
     }
 
     /// Those that aren't closed, the latest changed first.
@@ -290,11 +297,19 @@ fn check_sources(writer: &Writer, change: &TaskChange) -> Result<()> {
 pub(crate) fn open(db: &Connection, scope: Scope) -> Result<Vec<StoredTask>> {
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
-        "SELECT id, project, updated_at, last_event, private, task FROM task
+        "SELECT id, project, updated_at, last_event, private, task, person FROM heard_task
          WHERE open AND (?1 OR project IS NULL OR project IS ?2) ORDER BY last_event DESC",
     )?;
     let rows = statement.query_map(params![all, project], read_row)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+/// The task, if whoever is listening may hear of it.
+fn heard(db: &Connection, id: Ref) -> Result<StoredTask> {
+    if people::is_kept(db, id)? {
+        return Err(Error::NotFound(id));
+    }
+    stored(db, id)
 }
 
 fn stored(db: &Connection, id: Ref) -> Result<StoredTask> {
@@ -302,7 +317,7 @@ fn stored(db: &Connection, id: Ref) -> Result<StoredTask> {
         return Error::invalid(format!("{id} is no task. Tasks look like g-12"));
     };
     db.prepare_cached(
-        "SELECT id, project, updated_at, last_event, private, task FROM task WHERE id = ?1",
+        "SELECT id, project, updated_at, last_event, private, task, person FROM task WHERE id = ?1",
     )?
     .query_row([number], read_row)
     .optional()?
@@ -317,6 +332,7 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<StoredTask> {
         updated_at: row.get(2)?,
         last_event: row.get(3)?,
         private: row.get(4)?,
+        belongs_to: row.get(6)?,
         task: serde_json::from_str(&json).map_err(|error| {
             rusqlite::Error::FromSqlConversionFailure(
                 5,
@@ -328,18 +344,21 @@ fn read_row(row: &rusqlite::Row) -> rusqlite::Result<StoredTask> {
 }
 
 pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()> {
-    let (Some(what @ Ref::Task(id)), Ok(change)) =
-        (event.subject, serde_json::from_value(body.data.clone()))
-    else {
+    let (Some(what @ Ref::Task(id)), Ok(change)) = (
+        event.subject,
+        serde_json::from_value::<TaskChange>(body.data.clone()),
+    ) else {
         return view::damaged(db, &format!("the text of k-{}", event.id));
     };
-    let mut task = match stored(db, what) {
-        Ok(old) => old.task,
-        Err(Error::NotFound(_)) => Task::default(),
+    // What is written into a task that everybody hears of is for everybody.
+    let (mut task, person) = match stored(db, what) {
+        Ok(old) => (old.task, old.belongs_to),
+        Err(Error::NotFound(_)) => (Task::default(), body.context.person.clone()),
         Err(error) => return Err(error),
     };
+    let person = person.filter(|_| !change.share);
     task.change(change);
-    db.prepare_cached("INSERT OR REPLACE INTO task VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)")?
+    db.prepare_cached("INSERT OR REPLACE INTO task VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")?
         .execute(params![
             id,
             body.context.project,
@@ -348,6 +367,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
             event.at,
             event.id,
             serde_json::to_string(&task).expect("a task is strings and lists"),
+            person,
         ])?;
     // The steps of this run belong to it from now on.
     let run = format!("task\n{}", body.context.run());

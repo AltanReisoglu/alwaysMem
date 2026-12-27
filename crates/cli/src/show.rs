@@ -10,10 +10,11 @@ pub fn notes(notes: &[Note]) -> String {
         let project = note.project.as_deref().unwrap_or("global");
         let tags: String = note.tags.iter().map(|tag| format!(" #{tag}")).collect();
         let mut text = format!(
-            "[{}] {} {} {project}{tags}\n{}",
+            "[{}] {} {} {project}{tags}{}\n{}",
             note.id,
             clock::day(note.updated_at),
             note.kind.name(),
+            only_for(&note.belongs_to),
             note.text
         );
         for (name, value) in [
@@ -40,11 +41,26 @@ pub fn notes(notes: &[Note]) -> String {
     notes.iter().map(show_one).collect::<Vec<_>>().join("\n\n")
 }
 
+fn only_for(person: &Option<String>) -> String {
+    match person {
+        Some(person) => format!(" (only for {person})"),
+        None => String::new(),
+    }
+}
+
 pub fn tasks(tasks: &[StoredTask]) -> String {
     if tasks.is_empty() {
         return "no open tasks".to_owned();
     }
-    let show_one = |task: &StoredTask| describe_task(task).join("\n");
+    let show_one = |task: &StoredTask| {
+        let lines = describe_task(task);
+        format!(
+            "{}{}\n{}",
+            lines[0],
+            only_for(&task.belongs_to),
+            lines[1..].join("\n")
+        )
+    };
     tasks.iter().map(show_one).collect::<Vec<_>>().join("\n\n")
 }
 
@@ -57,9 +73,10 @@ pub fn due(due: &Due) -> String {
         .map(|key| format!(" (key {key:?})"))
         .unwrap_or_default();
     format!(
-        "{state} since {}: {id}{}{key}",
+        "{state} since {}: {id}{}{key}{}",
         clock::local(due.since),
-        due.what
+        due.what,
+        only_for(&due.belongs_to)
     )
 }
 
@@ -77,6 +94,7 @@ pub fn obligations(due_now: &[Due], open: &[Obligation]) -> String {
                 line.push_str(&format!(", {name} {value}"));
             }
         }
+        line.push_str(&only_for(&each.belongs_to));
         if let Some(schedule) = &what.schedule {
             line.push_str(&format!(
                 ", at {} {}",

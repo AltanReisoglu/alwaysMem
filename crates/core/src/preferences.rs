@@ -55,7 +55,7 @@ impl Store {
     pub fn suggestions(&mut self) -> Result<Vec<(Ref, String)>> {
         let rows: Vec<(u64, Option<String>)> = self.read(|db| {
             let mut statement = db.prepare_cached(
-                "SELECT id, content FROM event WHERE kind = 'suggestion'
+                "SELECT id, content FROM heard_event WHERE kind = 'suggestion'
                  AND id > (SELECT coalesce(max(id), 0) FROM event WHERE kind = 'preferences') ORDER BY id",
             )?;
             let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;

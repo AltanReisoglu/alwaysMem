@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::Result;
 use crate::event::{Body, Envelope, Kind};
 use crate::log::Position;
-use crate::{notes, obligations, tasks, trace};
+use crate::{notes, obligations, people, tasks, trace};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 4;
+const SCHEMA_VERSION: i64 = 5;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -26,7 +26,7 @@ CREATE TABLE damaged (place TEXT);
 CREATE TABLE erased (event INTEGER PRIMARY KEY);
 CREATE TABLE event (
     id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, subject TEXT,
-    ok INTEGER, private INTEGER NOT NULL, project TEXT, session TEXT, agent TEXT, content TEXT
+    ok INTEGER, private INTEGER NOT NULL, project TEXT, session TEXT, agent TEXT, content TEXT, person TEXT
 );
 CREATE INDEX event_subject ON event (subject) WHERE subject IS NOT NULL;
 CREATE INDEX event_project ON event (project, id);
@@ -53,7 +53,7 @@ CREATE TABLE hinted (run INTEGER, key TEXT, event INTEGER, times INTEGER, PRIMAR
 CREATE TABLE note (
     id INTEGER PRIMARY KEY, event INTEGER NOT NULL, state TEXT NOT NULL, project TEXT, private INTEGER NOT NULL,
     text TEXT NOT NULL, length INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-    replaced_by INTEGER, note TEXT NOT NULL, goes_with TEXT
+    replaced_by INTEGER, note TEXT NOT NULL, goes_with TEXT, person TEXT
 );
 CREATE INDEX note_goes_with ON note (id) WHERE goes_with IS NOT NULL;
 CREATE INDEX note_state ON note (state, updated_at);
@@ -61,15 +61,15 @@ CREATE TABLE posting (word TEXT, note INTEGER, times INTEGER, PRIMARY KEY (word,
 CREATE INDEX posting_note ON posting (note);
 CREATE TABLE task (
     id INTEGER PRIMARY KEY, project TEXT, open INTEGER NOT NULL, private INTEGER NOT NULL,
-    updated_at INTEGER NOT NULL, last_event INTEGER NOT NULL, task TEXT NOT NULL
+    updated_at INTEGER NOT NULL, last_event INTEGER NOT NULL, task TEXT NOT NULL, person TEXT
 );
 CREATE TABLE obligation (
     id INTEGER PRIMARY KEY, project TEXT, open INTEGER NOT NULL, private INTEGER NOT NULL,
-    created_at INTEGER NOT NULL, missed_until INTEGER NOT NULL, matches TEXT, obligation TEXT NOT NULL
+    created_at INTEGER NOT NULL, missed_until INTEGER NOT NULL, matches TEXT, obligation TEXT NOT NULL, person TEXT
 );
 CREATE TABLE job (
     project TEXT, key TEXT, state TEXT NOT NULL, at INTEGER NOT NULL, event INTEGER NOT NULL,
-    what TEXT, step INTEGER, PRIMARY KEY (project, key)
+    what TEXT, step INTEGER, person TEXT, PRIMARY KEY (project, key)
 ) WITHOUT ROWID;
 ";
 
@@ -128,6 +128,7 @@ impl View {
         db.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, true)?;
         db.pragma_update(None, "wal_autocheckpoint", 0)?;
         db.set_prepared_statement_cache_capacity(64);
+        people::prepare(&db)?;
         Ok(View {
             path: path.to_owned(),
             db,
@@ -229,20 +230,23 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
     let nowhere = Default::default();
     let context = body.map_or(&nowhere, |body| &body.context);
     let subject = event.subject.map(|subject| subject.to_string());
-    db.prepare_cached("INSERT INTO event VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)")?
-        .execute(params![
-            event.id,
-            event.at,
-            event.kind.name(),
-            event.by.name(),
-            subject,
-            event.ok,
-            event.private,
-            context.project,
-            context.session,
-            context.agent,
-            event.content,
-        ])?;
+    db.prepare_cached(
+        "INSERT INTO event VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+    )?
+    .execute(params![
+        event.id,
+        event.at,
+        event.kind.name(),
+        event.by.name(),
+        subject,
+        event.ok,
+        event.private,
+        context.project,
+        context.session,
+        context.agent,
+        event.content,
+        context.person,
+    ])?;
     let origin = subject.unwrap_or_else(|| format!("k-{}", event.id));
     for each in &event.links {
         link(db, &origin, each.link.name(), &each.to.to_string())?;

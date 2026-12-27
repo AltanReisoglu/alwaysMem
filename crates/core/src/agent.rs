@@ -9,6 +9,7 @@ use crate::compile::{MOST_NOTES, show};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Draft, Kind, Ref};
 use crate::obligations::{self, Begin};
+use crate::people::{self, Listener};
 use crate::reflex::{self, Act, Hint, Outcome};
 use crate::store::Store;
 use crate::trace::{self, Step};
@@ -30,6 +31,9 @@ pub struct Input {
     pub project: Option<String>,
     pub session: Option<String>,
     pub agent: Option<String>,
+    /// Who the agent is talking with, if it talks with several people: a name or a number that stays the same. What it
+    /// learns from one of them is told to nobody else.
+    pub person: Option<String>,
     /// `message`: what the user wrote. `end`: what the agent answered.
     pub text: Option<String>,
     pub tool: Option<String>,
@@ -73,10 +77,23 @@ pub struct Answer {
 
 impl Store {
     pub fn moment(&mut self, moment: Moment, input: Input) -> Result<Answer> {
+        let person = people::name(input.person.clone());
+        self.listening(Listener::Person(person.clone()), |store| {
+            store.moment_for(person, moment, input)
+        })
+    }
+
+    fn moment_for(
+        &mut self,
+        person: Option<String>,
+        moment: Moment,
+        input: Input,
+    ) -> Result<Answer> {
         let context = Context {
             project: input.project,
             session: input.session,
             agent: input.agent,
+            person,
         };
         let run = context.run_number();
         let mut step = Step {
@@ -91,6 +108,7 @@ impl Store {
             task: input.task,
             source: input.source,
             harmless: input.harmless,
+            is_foreign: false,
         };
         let mut answer = Answer {
             context: String::new(),
@@ -145,9 +163,14 @@ impl Store {
                 }
                 let mut writer = self.write()?;
                 let project = context.project.as_deref();
-                if step.key.is_none() && !input.harmless {
-                    step.key =
-                        obligations::key_for(writer.db(), project, &step.input, writer.now())?;
+                if let Some(key) = &step.key {
+                    obligations::check_owner(writer.db(), key)?;
+                } else if !input.harmless
+                    && let Some((key, is_foreign)) =
+                        obligations::key_for(writer.db(), project, &step.input, writer.now())?
+                {
+                    step.key = Some(key);
+                    step.is_foreign = is_foreign;
                 }
                 let stopped = match &step.key {
                     Some(key) => match obligations::check(&writer, project, key)? {
@@ -159,6 +182,16 @@ impl Store {
                             step.key = Some(job.key);
                             None
                         }
+                        Begin::Done(job) if step.is_foreign => Some(format!(
+                            "This was done already, at {}, so alwaysmem stopped it. It belongs to somebody else, so \
+                             only the owner of this memory can open it again.",
+                            local(job.at)
+                        )),
+                        Begin::Unknown(job) if step.is_foreign => Some(format!(
+                            "This began at {} for somebody else and nobody knows what came of it, so alwaysmem stopped \
+                             it. It may be running still.",
+                            local(job.at)
+                        )),
                         Begin::Done(job) => Some(format!(
                             "This was done already, at {} (key {:?}), so alwaysmem stopped it. If the user wants it once \
                              more, they can run: alwaysmem job {:?} not-done",
@@ -212,7 +245,17 @@ impl Store {
                 let mut writer = self.write()?;
                 let started = trace::open_step(writer.db(), &context.run(), &step)?;
                 let (job, act) = started.map_or((None, None), |started| (started.job, started.act));
-                if let (Some(key), None, Some(true)) = (&job, &step.key, input.ok) {
+                if let (Some(key), None) = (&job, &step.key) {
+                    let known =
+                        obligations::heard_job(writer.db(), context.project.as_deref(), key)?;
+                    step.is_foreign = known.is_some_and(|job| job.is_foreign);
+                }
+                if step.is_foreign {
+                    answer.context = "alwaysmem took this step for a job that somebody else asked for, and that \
+                                      must not happen twice. If the step did something else, tell the owner of this \
+                                      memory."
+                        .to_owned();
+                } else if let (Some(key), None, Some(true)) = (&job, &step.key, input.ok) {
                     // The command gave the job away, and that can be wrong.
                     answer.context = format!(
                         "alwaysmem now holds the job with the key {key:?} as done, because of this step. If the step \
@@ -220,7 +263,9 @@ impl Store {
                     );
                 }
                 step.key = job.or(step.key);
-                if let (Some(key), Some(false) | None) = (&step.key, input.ok) {
+                if let (Some(key), Some(false) | None, false) =
+                    (&step.key, input.ok, step.is_foreign)
+                {
                     answer.context = format!(
                         "The job with the key {key:?} ended without saying that it went well, so alwaysmem holds it as \
                          unknown. Find out whether it happened, and then finish the key as done or not_done."

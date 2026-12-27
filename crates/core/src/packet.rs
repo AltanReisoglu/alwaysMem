@@ -9,6 +9,7 @@ use crate::error::Result;
 use crate::event::{Context, Ref};
 use crate::notes::{self, Note, NoteKind, Scope};
 use crate::obligations::{self, Due, Obligation};
+use crate::people::Listener;
 use crate::store::Store;
 use crate::tasks::{self, Outcome, Status, StoredTask};
 use crate::trace::{self, cut};
@@ -98,7 +99,7 @@ impl Store {
             // What the task says already needs no telling again.
             let after = tasks.first().map_or(0, |task| task.last_event);
             let mut statement = db.prepare_cached(
-                "SELECT id FROM event WHERE project IS ?1 AND id > ?2 AND kind IN ('message', 'after', 'end')
+                "SELECT id FROM heard_event WHERE project IS ?1 AND id > ?2 AND kind IN ('message', 'after', 'end')
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let steps: Vec<u64> = statement
@@ -115,6 +116,15 @@ impl Store {
                 notes,
             ))
         })?;
+
+        // Whoever wakes up for nobody in particular has to know that somebody is waiting, but not for what.
+        let waiting = match context.person {
+            Some(_) => 0,
+            None => self.listening(Listener::Owner, |store| {
+                let all = store.read(|db| obligations::due(db, scope, now))?;
+                Ok(all.iter().filter(|due| due.belongs_to.is_some()).count())
+            })?,
+        };
 
         let introduction = INTRODUCTION.chars().count();
         let mut builder = Builder {
@@ -167,6 +177,14 @@ impl Store {
                 .filter(|obligation| !is_due(obligation.id))
                 .map(open_line),
         );
+        if waiting > 0 {
+            lines.push(Line {
+                what: None,
+                text: format!(
+                    "- {waiting} more are due that belong to one person each. Wake up with their `person` to hear them."
+                ),
+            });
+        }
         builder.section("What you owe", lines, 30, "Ask for the obligations");
 
         let mut lines = Vec::new();
