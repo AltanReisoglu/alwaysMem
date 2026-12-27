@@ -1,0 +1,1064 @@
+//! What the agent owes to the world: promises, schedules, things it waits for, and jobs that happen outside.
+//!
+//! A job has a key, and a key is good for one time. It is taken before the job starts, so after a crash
+//! nobody has to guess: the job is done, or it hasn't begun, or somebody has to go and look.
+
+use jiff::civil::{DateTime, Time, Weekday};
+use jiff::tz::TimeZone;
+use jiff::{Timestamp, ToSpan};
+use rusqlite::{Connection, OptionalExtension, params};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::clock::timestamp;
+use crate::error::{Error, Result};
+use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
+use crate::notes::Scope;
+use crate::ontology::LinkKind;
+use crate::store::{Store, Writer};
+use crate::trace::brief;
+use crate::{redact, view};
+
+/// A shorter pattern would stop steps that it wasn't meant for.
+const LEAST_PATTERN: usize = 8;
+/// Before that, a job without a result may just be running still.
+const PATIENCE: u64 = 10 * 60 * 1000;
+const MOST_DAYS_BACK: usize = 4000;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ObligationKind {
+    /// Somebody was told that this will happen.
+    Promise,
+    /// It is to be done again and again, at a time of the day.
+    Schedule,
+    /// Something has to happen elsewhere first.
+    Waiting,
+    /// It changes something outside, and must not happen twice.
+    Job,
+}
+
+impl ObligationKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ObligationKind::Promise => "promise",
+            ObligationKind::Schedule => "schedule",
+            ObligationKind::Waiting => "waiting",
+            ObligationKind::Job => "job",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum Day {
+    Mon,
+    Tue,
+    Wed,
+    Thu,
+    Fri,
+    Sat,
+    Sun,
+}
+
+impl Day {
+    fn is(self, day: Weekday) -> bool {
+        let day = match day {
+            Weekday::Monday => Day::Mon,
+            Weekday::Tuesday => Day::Tue,
+            Weekday::Wednesday => Day::Wed,
+            Weekday::Thursday => Day::Thu,
+            Weekday::Friday => Day::Fri,
+            Weekday::Saturday => Day::Sat,
+            Weekday::Sunday => Day::Sun,
+        };
+        self == day
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Schedule {
+    /// Such as `09:00`.
+    pub at: String,
+    /// Such as `Europe/Istanbul`. By default the one of this computer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zone: Option<String>,
+    /// By default every day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<Day>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct NewObligation {
+    pub kind: ObligationKind,
+    pub what: String,
+    /// Who it was promised to, or who asked for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
+    /// When to come back to it, such as `2026-12-28 09:00` or `2026-12-28T06:00:00Z`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub due: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub schedule: Option<Schedule>,
+    /// The key of a job. The same key never starts twice.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    /// A piece of the command that does it, such as `gh pr create`. A step that runs this counts as the job.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub matches: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task: Option<Ref>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    Kept,
+    Cancelled,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Change {
+    New(NewObligation),
+    Close { how: End, note: Option<String> },
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Obligation {
+    pub id: Ref,
+    pub project: Option<String>,
+    pub created_at: u64,
+    #[serde(skip)]
+    pub open: bool,
+    #[serde(skip)]
+    pub(crate) missed_until: u64,
+    #[serde(skip)]
+    pub(crate) private: bool,
+    #[serde(flatten)]
+    pub what: NewObligation,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum JobState {
+    /// It began. Without anything after this, nobody knows what came of it.
+    Planned,
+    Done,
+    /// It ended in a way that doesn't tell whether it happened.
+    Unknown,
+    /// Somebody made sure that it didn't happen, so it may start again.
+    NotDone,
+}
+
+impl JobState {
+    pub fn name(self) -> &'static str {
+        match self {
+            JobState::Planned => "planned",
+            JobState::Done => "done",
+            JobState::Unknown => "unknown",
+            JobState::NotDone => "not_done",
+        }
+    }
+
+    fn read(name: &str) -> JobState {
+        match name {
+            "planned" => JobState::Planned,
+            "done" => JobState::Done,
+            "not_done" => JobState::NotDone,
+            _ => JobState::Unknown,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Job {
+    pub key: String,
+    pub project: Option<String>,
+    pub state: JobState,
+    pub at: u64,
+    pub what: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum Begin {
+    /// The key is taken now. Do the job, and tell how it went.
+    Go(String),
+    /// It was done before.
+    Done(Job),
+    /// It began before, and nobody knows what came of it.
+    Unknown(Job),
+}
+
+/// Something whose time has come.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Due {
+    pub id: Option<Ref>,
+    pub what: String,
+    /// The key to begin it with.
+    pub key: Option<String>,
+    pub since: u64,
+    /// It began, and nobody knows what came of it.
+    pub unknown: bool,
+    /// How many earlier times passed without anybody there.
+    pub missed: usize,
+}
+
+impl Store {
+    pub fn add_obligation(
+        &mut self,
+        context: &Context,
+        by: Author,
+        new: NewObligation,
+    ) -> Result<Ref> {
+        let new = checked(new)?;
+        let mut writer = self.write()?;
+        let same =
+            |old: &Obligation| old.what == new || new.key.is_some() && old.what.key == new.key;
+        let mut known = all(
+            writer.db(),
+            Scope::Project(context.project.as_deref()),
+            true,
+        )?;
+        known.retain(|old| old.project == context.project && same(old));
+        if let Some(old) = known.first() {
+            return Ok(old.id);
+        }
+        let id = Ref::Obligation(view::next_number(writer.db(), "last_y")?);
+        let draft = Draft::new(Kind::Obligation, by)
+            .about(id)
+            .links(LinkKind::PartOf, new.task)
+            .body(context, &Change::New(new));
+        writer.append(draft)?;
+        Ok(id)
+    }
+
+    pub fn close_obligation(
+        &mut self,
+        id: Ref,
+        by: Author,
+        how: End,
+        note: Option<String>,
+    ) -> Result<()> {
+        let mut writer = self.write()?;
+        let old = one(writer.db(), id)?;
+        if !old.open {
+            return Error::invalid(format!("{id} is closed already"));
+        }
+        let context = Context {
+            project: old.project,
+            ..Context::default()
+        };
+        let draft = Draft::new(Kind::Obligation, by)
+            .about(id)
+            .body(&context, &Change::Close { how, note });
+        writer.append(draft)?;
+        Ok(())
+    }
+
+    pub fn open_obligations(&mut self, scope: Scope) -> Result<Vec<Obligation>> {
+        self.read(|db| all(db, scope, true))
+    }
+
+    /// Takes the key of a job, unless somebody had it before. `again` is for a user who knows better.
+    ///
+    /// The key can also be the number of a schedule, which stands for the latest time that has come.
+    pub fn begin(
+        &mut self,
+        context: &Context,
+        by: Author,
+        key: &str,
+        what: Option<&str>,
+        again: bool,
+    ) -> Result<Begin> {
+        let mut writer = self.write()?;
+        begin(&mut writer, context, by, key, what, again)
+    }
+
+    /// Tells what came of a job.
+    pub fn finish(
+        &mut self,
+        context: &Context,
+        by: Author,
+        key: &str,
+        state: JobState,
+        source: Option<Ref>,
+    ) -> Result<Job> {
+        let mut writer = self.write()?;
+        if let Some(source) = source {
+            writer.known_event(source)?;
+        }
+        finish(&mut writer, context, by, key, state, source)
+    }
+
+    pub fn job(&mut self, context: &Context, key: &str) -> Result<Option<Job>> {
+        let now = self.now();
+        self.read(|db| {
+            let (key, _, project) = resolve(db, context.project.as_deref(), key, now)?;
+            job(db, project.as_deref(), &key)
+        })
+    }
+
+    /// What is due now, and when to look again.
+    pub fn due(&mut self, scope: Scope) -> Result<(Vec<Due>, Option<u64>)> {
+        let now = self.now();
+        self.read(|db| {
+            let mut found = due(db, scope, now)?;
+            found.retain(|due| due.id.is_some() || now.saturating_sub(due.since) >= PATIENCE);
+            Ok((found, next(db, scope, now)?))
+        })
+    }
+}
+
+fn checked(mut new: NewObligation) -> Result<NewObligation> {
+    new.what = new.what.trim().to_owned();
+    if new.what.is_empty() {
+        return Err(Error::Empty);
+    }
+    if let Some(due) = &new.due {
+        new.due = Some(read_time(due)?.to_string());
+    }
+    match (&mut new.schedule, new.kind) {
+        (Some(schedule), ObligationKind::Schedule) => {
+            read_clock(&schedule.at)?;
+            let zone = match &schedule.zone {
+                Some(zone) => zone.clone(),
+                None => TimeZone::system().iana_name().unwrap_or("UTC").to_owned(),
+            };
+            TimeZone::get(&zone)
+                .map_err(|_| Error::Invalid(format!("there is no time zone {zone:?}")))?;
+            schedule.zone = Some(zone);
+        }
+        (None, ObligationKind::Schedule) => {
+            return Error::invalid("a schedule needs `schedule`, such as {\"at\": \"09:00\"}");
+        }
+        (Some(_), _) => return Error::invalid("only the kind `schedule` can have a `schedule`"),
+        (None, _) => {}
+    }
+    let has_key = new.key.as_deref().is_some_and(|key| !key.trim().is_empty());
+    match new.kind {
+        ObligationKind::Job if !has_key => {
+            return Error::invalid(
+                "a job needs a `key` that names it for good, such as `release-1.4/tweet`",
+            );
+        }
+        ObligationKind::Job => {}
+        _ if new.key.is_some() => return Error::invalid("only a job has a `key` of its own"),
+        _ => {}
+    }
+    if let Some(key) = &new.key {
+        check_key(key)?;
+    }
+    if let Some(pattern) = &new.matches {
+        check_key(pattern)?;
+        if !matches!(new.kind, ObligationKind::Job | ObligationKind::Schedule) {
+            return Error::invalid("only a job or a schedule can have `matches`");
+        }
+        if pattern.trim().chars().count() < LEAST_PATTERN {
+            return Error::invalid(format!(
+                "`matches` needs {LEAST_PATTERN} characters or more, or it would stop other steps too"
+            ));
+        }
+    }
+    Ok(new)
+}
+
+/// Two secrets would look like the same key, since neither reaches the disk.
+fn check_key(key: &str) -> Result<()> {
+    if redact::text(key).is_some() {
+        return Error::invalid("a key can't hold a password or a token. Give it a name instead");
+    }
+    Ok(())
+}
+
+fn read_time(text: &str) -> Result<Timestamp> {
+    let text = text.trim();
+    if let Ok(time) = text.parse::<Timestamp>() {
+        return Ok(time);
+    }
+    text.parse::<DateTime>()
+        .and_then(|time| time.to_zoned_datetime(TimeZone::system()))
+        .map(|time| time.timestamp())
+        .map_err(|_| {
+            Error::Invalid(format!(
+                "{text:?} is no time. Write it like 2026-12-28 09:00 or 2026-12-28T06:00:00Z"
+            ))
+        })
+}
+
+fn read_clock(text: &str) -> Result<Time> {
+    let wrong = || {
+        Error::Invalid(format!(
+            "{text:?} is no time of the day. Write it like 09:00"
+        ))
+    };
+    let (hour, minute) = text.split_once(':').ok_or_else(wrong)?;
+    let number = |part: &str| part.parse::<i8>().map_err(|_| wrong());
+    Time::new(number(hour)?, number(minute)?, 0, 0).map_err(|_| wrong())
+}
+
+/// The times of a schedule in `[from, to]`, latest first, each with what tells it apart.
+fn times(schedule: &Schedule, from: u64, to: u64, most: usize) -> Vec<(u64, String)> {
+    let mut found = Vec::new();
+    let zone = schedule.zone.as_deref().unwrap_or("UTC");
+    let (Ok(clock), Ok(zone)) = (read_clock(&schedule.at), TimeZone::get(zone)) else {
+        return found;
+    };
+    let mut day = timestamp(to).to_zoned_datetime(zone.clone()).date();
+    for _ in 0..MOST_DAYS_BACK {
+        let fits =
+            schedule.days.is_empty() || schedule.days.iter().any(|each| each.is(day.weekday()));
+        // Where the clocks skip this time, it moves on by as much.
+        let time = day.to_datetime(clock).to_zoned_datetime(zone.clone());
+        let Ok(time) = time.map(|time| time.timestamp().as_millisecond().max(0) as u64) else {
+            break;
+        };
+        if time < from || found.len() >= most {
+            break;
+        }
+        if fits && time <= to {
+            found.push((
+                time,
+                format!("{day}-{:02}{:02}", clock.hour(), clock.minute()),
+            ));
+        }
+        match day.yesterday() {
+            Ok(before) => day = before,
+            Err(_) => break,
+        }
+    }
+    found
+}
+
+fn next_time(schedule: &Schedule, after: u64) -> Option<u64> {
+    // A week later every day of the week has been there, and an hour more covers any change of the clocks.
+    let end = timestamp(after).checked_add((8 * 24 + 1).hours()).ok()?;
+    let end = end.as_millisecond().max(0) as u64;
+    times(schedule, after + 1, end, usize::MAX)
+        .last()
+        .map(|(time, _)| *time)
+}
+
+/// Turns the number of a schedule into the key of its latest time. Also gives whose key it is.
+fn resolve(
+    db: &Connection,
+    project: Option<&str>,
+    key: &str,
+    now: u64,
+) -> Result<(String, Option<Ref>, Option<String>)> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Error::invalid("the key can't be empty");
+    }
+    let (number, time) = key
+        .split_once('/')
+        .map_or((key, None), |(id, time)| (id, Some(time)));
+    if let Ok(id @ Ref::Obligation(_)) = number.parse::<Ref>() {
+        let owner = one(db, id)?;
+        if let Some(schedule) = &owner.what.schedule {
+            let time = match time {
+                Some(time) => time.to_owned(),
+                None => match times(schedule, owner.created_at, now, 1).pop() {
+                    Some((_, time)) => time,
+                    None => {
+                        return Error::invalid(format!("the first time of {id} hasn't come yet"));
+                    }
+                },
+            };
+            return Ok((format!("{id}/{time}"), Some(id), owner.project));
+        }
+        if let Some(key) = owner.what.key {
+            return Ok((key, Some(id), owner.project));
+        }
+        return Error::invalid(format!("{id} has no key. Close it when it is settled"));
+    }
+    let owner: Option<u64> = db
+        .prepare_cached(
+            "SELECT id FROM obligation WHERE project IS ?1 AND obligation ->> 'key' = ?2 ORDER BY id DESC LIMIT 1",
+        )?
+        .query_row(params![project, key], |row| row.get(0))
+        .optional()?;
+    Ok((
+        key.to_owned(),
+        owner.map(Ref::Obligation),
+        project.map(str::to_owned),
+    ))
+}
+
+/// Commands that look at a file, move it about or change it, but don't run it. `alwaysmem once` does run it, and
+/// keeps the key itself.
+const LOOKING: &[&str] = &[
+    "alwaysmem",
+    "awk",
+    "bat",
+    "cat",
+    "cd",
+    "chmod",
+    "cmp",
+    "cp",
+    "diff",
+    "echo",
+    "file",
+    "find",
+    "git",
+    "grep",
+    "head",
+    "less",
+    "ln",
+    "ls",
+    "man",
+    "mkdir",
+    "more",
+    "mv",
+    "nano",
+    "nvim",
+    "printf",
+    "rg",
+    "rm",
+    "sed",
+    "shellcheck",
+    "stat",
+    "tail",
+    "test",
+    "touch",
+    "type",
+    "vi",
+    "vim",
+    "wc",
+    "which",
+];
+
+/// Whether this input does what the pattern says, and doesn't just name it as `cat send.sh` does.
+fn does(input: &Value, pattern: &str) -> bool {
+    let pattern = squeeze(pattern);
+    // Next to a command there may be words about it, which run nothing.
+    let command = ["command", "cmd"]
+        .iter()
+        .find_map(|field| input[field].as_str())
+        .or(input.as_str());
+    let Some(command) = command else {
+        return brief(input, usize::MAX).contains(&pattern);
+    };
+    if !squeeze(command).contains(&pattern) {
+        return false;
+    }
+    let mut parts = command
+        .split(['\n', ';', '&', '|', '(', ')'])
+        .map(squeeze)
+        .filter(|part| part.contains(&pattern))
+        .peekable();
+    parts.peek().is_none() // The pattern itself has several parts.
+        || parts.any(|part| {
+            let words: Vec<&str> = part
+                .split(' ')
+                .skip_while(|word| *word == "sudo" || word.contains('='))
+                .collect();
+            let first = words.first().and_then(|word| word.rsplit('/').next());
+            words.join(" ").starts_with(&pattern)
+                || !first.is_some_and(|first| LOOKING.contains(&first))
+        })
+}
+
+fn squeeze(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// The key of the job that a step does, going by its input.
+pub(crate) fn key_for(
+    db: &Connection,
+    project: Option<&str>,
+    input: &Value,
+    now: u64,
+) -> Result<Option<String>> {
+    let patterns: Vec<(u64, String)> = db
+        .prepare_cached(
+            "SELECT id, matches FROM obligation WHERE matches IS NOT NULL AND project IS ?1
+             ORDER BY open DESC, length(matches) DESC, id DESC",
+        )?
+        .query_map(params![project], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    for (id, pattern) in patterns {
+        if !does(input, &pattern) {
+            continue;
+        }
+        // A schedule whose first time hasn't come has no key yet, and stops nothing.
+        if let Ok((key, _, _)) = resolve(db, project, &Ref::Obligation(id).to_string(), now) {
+            return Ok(Some(key));
+        }
+    }
+    Ok(None)
+}
+
+/// Whether a job may begin. This doesn't take the key yet: a step or a job event does.
+pub(crate) fn check(writer: &Writer, project: Option<&str>, key: &str) -> Result<Begin> {
+    check_key(key)?;
+    let (key, _, project) = resolve(writer.db(), project, key, writer.now())?;
+    Ok(match job(writer.db(), project.as_deref(), &key)? {
+        Some(job) if job.state == JobState::Done => Begin::Done(job),
+        Some(job) if job.state != JobState::NotDone => Begin::Unknown(job),
+        _ => Begin::Go(key),
+    })
+}
+
+/// Whether the agent has only said that it begins this job, so that the first step which does it isn't a second time.
+/// If the agent woke up since, nobody knows whether such a step was lost.
+pub(crate) fn is_announced(db: &Connection, job: &Job) -> Result<bool> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*) FROM job JOIN event ON event.id = job.event
+             WHERE job.project = ?1 AND job.key = ?2 AND job.state = 'planned'
+             AND event.kind = 'job' AND event.author = 'agent' AND NOT EXISTS (
+                 SELECT 1 FROM event AS later
+                 WHERE later.kind = 'wake' AND later.id > job.event AND later.project IS event.project)",
+        )?
+        .query_row([job.project.as_deref().unwrap_or(""), &job.key], |row| {
+            row.get(0)
+        })?)
+}
+
+fn begin(
+    writer: &mut Writer,
+    context: &Context,
+    by: Author,
+    key: &str,
+    what: Option<&str>,
+    again: bool,
+) -> Result<Begin> {
+    let project = context.project.as_deref();
+    let checked = check(writer, project, key)?;
+    if !again && !matches!(checked, Begin::Go(_)) {
+        return Ok(checked);
+    }
+    let (key, owner, project) = resolve(writer.db(), project, key, writer.now())?;
+    let context = Context {
+        project,
+        ..context.clone()
+    };
+    save(
+        writer,
+        &context,
+        by,
+        owner,
+        &key,
+        JobState::Planned,
+        what,
+        None,
+    )?;
+    Ok(Begin::Go(key))
+}
+
+fn finish(
+    writer: &mut Writer,
+    context: &Context,
+    by: Author,
+    key: &str,
+    state: JobState,
+    source: Option<Ref>,
+) -> Result<Job> {
+    let now = writer.now();
+    let (key, owner, project) = resolve(writer.db(), context.project.as_deref(), key, now)?;
+    let Some(before) = job(writer.db(), project.as_deref(), &key)? else {
+        return Error::invalid(format!("no job began with the key {key:?}"));
+    };
+    if before.state == JobState::Done && state != JobState::Done && by != Author::User {
+        return Error::invalid(format!(
+            "{key:?} is done already. Only the user can open it again, with `alwaysmem job {key} not-done`"
+        ));
+    }
+    let context = Context {
+        project: project.clone(),
+        ..context.clone()
+    };
+    save(writer, &context, by, owner, &key, state, None, source)?;
+    job(writer.db(), project.as_deref(), &key)?
+        .ok_or_else(|| Error::Invalid(format!("the key {key:?} was lost")))
+}
+
+#[expect(clippy::too_many_arguments)]
+fn save(
+    writer: &mut Writer,
+    context: &Context,
+    by: Author,
+    owner: Option<Ref>,
+    key: &str,
+    state: JobState,
+    what: Option<&str>,
+    source: Option<Ref>,
+) -> Result<()> {
+    let mut draft = Draft::new(Kind::Job, by)
+        .links(LinkKind::Source, source)
+        .body(context, &json!({"job": key, "state": state, "what": what}));
+    draft.subject = owner;
+    writer.append(draft)?;
+    Ok(())
+}
+
+fn job(db: &Connection, project: Option<&str>, key: &str) -> Result<Option<Job>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT key, project, state, at, what FROM job WHERE project = ?1 AND key = ?2",
+        )?
+        .query_row([project.unwrap_or(""), key], read_job)
+        .optional()?)
+}
+
+fn read_job(row: &rusqlite::Row) -> rusqlite::Result<Job> {
+    let project: String = row.get(1)?;
+    Ok(Job {
+        key: row.get(0)?,
+        project: (!project.is_empty()).then_some(project),
+        state: JobState::read(&row.get::<_, String>(2)?),
+        at: row.get(3)?,
+        what: row.get(4)?,
+    })
+}
+
+pub(crate) fn one(db: &Connection, id: Ref) -> Result<Obligation> {
+    let Ref::Obligation(number) = id else {
+        return Error::invalid(format!("{id} is no obligation. They look like y-12"));
+    };
+    db.prepare_cached(
+        "SELECT id, project, created_at, open, missed_until, private, obligation FROM obligation WHERE id = ?1",
+    )?
+    .query_row([number], read_row)
+    .optional()?
+    .ok_or(Error::NotFound(id))
+}
+
+pub(crate) fn all(db: &Connection, scope: Scope, only_open: bool) -> Result<Vec<Obligation>> {
+    let (everywhere, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT id, project, created_at, open, missed_until, private, obligation FROM obligation
+         WHERE (open OR NOT ?1) AND (?2 OR project IS NULL OR project IS ?3) ORDER BY id",
+    )?;
+    let rows = statement.query_map(params![only_open, everywhere, project], read_row)?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn read_row(row: &rusqlite::Row) -> rusqlite::Result<Obligation> {
+    let json: String = row.get(6)?;
+    Ok(Obligation {
+        id: Ref::Obligation(row.get(0)?),
+        project: row.get(1)?,
+        created_at: row.get(2)?,
+        open: row.get(3)?,
+        missed_until: row.get(4)?,
+        private: row.get(5)?,
+        what: serde_json::from_str(&json).map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                6,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })?,
+    })
+}
+
+/// What is due at `now`, and every job that nobody knows the end of.
+pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
+    let mut found = Vec::new();
+    let mut told = Vec::new();
+    for obligation in all(db, scope, true)? {
+        let what = &obligation.what;
+        if let Some(schedule) = &what.schedule {
+            let mut times = times(schedule, obligation.missed_until, now, usize::MAX);
+            if times.is_empty() {
+                // The latest time may have been told as missed and still be open.
+                times = self::times(schedule, obligation.created_at, now, 1);
+            }
+            let project = obligation.project.as_deref();
+            let mut states = Vec::new();
+            for (time, name) in &times {
+                let key = format!("{}/{name}", obligation.id);
+                let state = job(db, project, &key)?.map(|job| job.state);
+                states.push((*time, key, state));
+            }
+            let mut states = states.into_iter();
+            let Some((since, key, state)) = states.next() else {
+                continue;
+            };
+            let missed = states
+                .filter(|(_, _, state)| matches!(state, None | Some(JobState::NotDone)))
+                .count();
+            if state != Some(JobState::Done) {
+                told.push(key.clone());
+                found.push(Due {
+                    id: Some(obligation.id),
+                    what: what.what.clone(),
+                    key: Some(key),
+                    since,
+                    unknown: matches!(state, Some(JobState::Planned | JobState::Unknown)),
+                    missed,
+                });
+            }
+        } else if let Some(due) = &what.due {
+            let time = read_time(due)?.as_millisecond().max(0) as u64;
+            if time <= now {
+                found.push(Due {
+                    id: Some(obligation.id),
+                    what: what.what.clone(),
+                    key: what.key.clone(),
+                    since: time,
+                    unknown: false,
+                    missed: 0,
+                });
+            }
+        }
+    }
+    let (all, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT key, project, state, at, what FROM job WHERE state IN ('planned', 'unknown')
+         AND (?1 OR project = '' OR project = ?2) ORDER BY at",
+    )?;
+    let jobs = statement.query_map(params![all, project.unwrap_or("")], read_job)?;
+    for job in jobs {
+        let job = job?;
+        if !told.contains(&job.key) {
+            found.push(Due {
+                id: None,
+                what: job.what.unwrap_or_else(|| job.key.clone()),
+                key: Some(job.key),
+                since: job.at,
+                unknown: true,
+                missed: 0,
+            });
+        }
+    }
+    Ok(found)
+}
+
+fn next(db: &Connection, scope: Scope, now: u64) -> Result<Option<u64>> {
+    let mut earliest: Option<u64> = None;
+    for obligation in all(db, scope, true)? {
+        let time = match (&obligation.what.schedule, &obligation.what.due) {
+            (Some(schedule), _) => next_time(schedule, now),
+            (None, Some(due)) => Some(read_time(due)?.as_millisecond().max(0) as u64),
+            (None, None) => None,
+        };
+        if let Some(time) = time.filter(|time| *time > now) {
+            earliest = Some(earliest.map_or(time, |other| other.min(time)));
+        }
+    }
+    Ok(earliest)
+}
+
+/// Writes down that the agent was told of the times that it missed, so that it only hears it once.
+pub(crate) fn told_missed(writer: &mut Writer, context: &Context, due: &[Due]) -> Result<()> {
+    for due in due.iter().filter(|due| due.missed > 0) {
+        if let Some(id) = due.id {
+            let draft = Draft::new(Kind::Missed, Author::Code)
+                .about(id)
+                .body(context, &json!({"times": due.missed, "until": due.since}));
+            writer.append(draft)?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()> {
+    let data = body.data.clone();
+    let bad = || view::damaged(db, &format!("the text of k-{}", event.id));
+    match (event.kind, event.subject) {
+        (Kind::Obligation, Some(Ref::Obligation(id))) => match serde_json::from_value(data) {
+            Ok(Change::New(new)) => {
+                if let Some(person) = &new.person {
+                    let origin = Ref::Obligation(id).to_string();
+                    view::link(
+                        db,
+                        &origin,
+                        LinkKind::Requested.name(),
+                        &format!("person:{person}"),
+                    )?;
+                }
+                db.prepare_cached(
+                    "INSERT OR REPLACE INTO obligation VALUES (?1, ?2, 1, ?3, ?4, ?4, ?5, ?6)",
+                )?
+                .execute(params![
+                    id,
+                    body.context.project,
+                    event.private,
+                    event.at,
+                    new.matches,
+                    serde_json::to_string(&new).expect("an obligation is strings"),
+                ])?;
+            }
+            Ok(Change::Close { how, .. }) => {
+                // What was cancelled stops nothing any more. What was done still does.
+                db.prepare_cached(
+                    "UPDATE obligation SET open = 0, matches = CASE WHEN ?2 THEN NULL ELSE matches END WHERE id = ?1",
+                )?
+                .execute(params![id, how == End::Cancelled])?;
+            }
+            Err(_) => return bad(),
+        },
+        (Kind::Missed, Some(Ref::Obligation(id))) => {
+            let until = data["until"].as_u64().unwrap_or(event.at);
+            db.prepare_cached(
+                "UPDATE obligation SET missed_until = max(missed_until, ?2) WHERE id = ?1",
+            )?
+            .execute([id, until])?;
+        }
+        (Kind::Job, owner) => {
+            let (Some(key), Some(state)) = (data["job"].as_str(), data["state"].as_str()) else {
+                return bad();
+            };
+            let project = body.context.project.as_deref();
+            let state = JobState::read(state);
+            set_job(db, event, project, key, owner, state, data["what"].as_str())?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+fn set_job(
+    db: &Connection,
+    event: &Envelope,
+    project: Option<&str>,
+    key: &str,
+    owner: Option<Ref>,
+    state: JobState,
+    what: Option<&str>,
+) -> Result<()> {
+    db.prepare_cached(
+        "INSERT INTO job (project, key, state, at, event, what) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+         ON CONFLICT DO UPDATE SET state = excluded.state, at = excluded.at, event = excluded.event,
+         what = coalesce(excluded.what, what)",
+    )?
+    .execute(params![
+        project.unwrap_or(""),
+        key,
+        state.name(),
+        event.at,
+        event.id,
+        what
+    ])?;
+    if let Some(Ref::Obligation(id)) = owner {
+        // A job is settled with its key. A schedule goes on.
+        db.prepare_cached(
+            "UPDATE obligation SET open = ?2 WHERE id = ?1 AND obligation ->> 'kind' = 'job'",
+        )?
+        .execute(params![id, state != JobState::Done])?;
+    }
+    Ok(())
+}
+
+/// A step that does a job takes its key when it starts, and settles it when it ends. That is one event each,
+/// so there is no moment at which a crash could leave the two apart.
+pub(crate) fn settle(
+    db: &Connection,
+    event: &Envelope,
+    project: Option<&str>,
+    key: &str,
+    what: Option<&str>,
+) -> Result<()> {
+    let Ok((key, owner, project)) = resolve(db, project, key, event.at) else {
+        return Ok(()); // What it belonged to was erased.
+    };
+    let project = project.as_deref();
+    let state = match (event.kind, event.ok) {
+        (Kind::Before, _) => JobState::Planned,
+        (_, Some(true)) => JobState::Done,
+        // Even a step that failed may have got as far as doing it.
+        _ => JobState::Unknown,
+    };
+    let done = job(db, project, &key)?.is_some_and(|job| job.state == JobState::Done);
+    if done {
+        return Ok(());
+    }
+    // The name of the tool says little, so it only stands in where nothing better is known.
+    let known = job(db, project, &key)?.and_then(|job| job.what);
+    let what = if known.is_some() || owner.is_some() {
+        None
+    } else {
+        what
+    };
+    set_job(db, event, project, &key, owner, state, what)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn at(text: &str) -> u64 {
+        text.parse::<Timestamp>().unwrap().as_millisecond() as u64
+    }
+
+    #[test]
+    fn schedules_follow_the_clock_on_the_wall() {
+        let schedule = Schedule {
+            at: "09:00".into(),
+            zone: Some("Europe/Berlin".into()),
+            days: vec![],
+        };
+        // The clocks went forward on March 29th of 2026.
+        let found = times(
+            &schedule,
+            at("2026-03-28T00:00:00Z"),
+            at("2026-03-30T06:59:00Z"),
+            9,
+        );
+        let wanted = [at("2026-03-29T07:00:00Z"), at("2026-03-28T08:00:00Z")];
+        assert_eq!(
+            found.iter().map(|(time, _)| *time).collect::<Vec<_>>(),
+            wanted
+        );
+        assert_eq!(found[0].1, "2026-03-29-0900");
+        assert_eq!(
+            next_time(&schedule, wanted[0]),
+            Some(at("2026-03-30T07:00:00Z"))
+        );
+
+        let skipped = Schedule {
+            at: "02:30".into(),
+            ..schedule
+        };
+        let found = times(
+            &skipped,
+            at("2026-03-29T00:00:00Z"),
+            at("2026-03-29T12:00:00Z"),
+            9,
+        );
+        assert_eq!(
+            found.len(),
+            1,
+            "a time that the clocks skip still comes once"
+        );
+    }
+
+    #[test]
+    fn schedules_can_have_days() {
+        let schedule = Schedule {
+            at: "17:30".into(),
+            zone: Some("Europe/Istanbul".into()),
+            days: vec![Day::Mon, Day::Fri],
+        };
+        // December 27th of 2026 is a Sunday.
+        let found = times(&schedule, 0, at("2026-12-27T12:00:00Z"), 2);
+        assert_eq!(
+            found.into_iter().map(|(_, name)| name).collect::<Vec<_>>(),
+            ["2026-12-25-1730", "2026-12-21-1730"]
+        );
+        assert_eq!(
+            next_time(&schedule, at("2026-12-27T12:00:00Z")),
+            Some(at("2026-12-28T14:30:00Z"))
+        );
+    }
+
+    #[test]
+    fn reads_times() {
+        assert_eq!(
+            read_time("2026-12-28T06:00:00Z").unwrap().to_string(),
+            "2026-12-28T06:00:00Z"
+        );
+        assert!(read_time("2026-12-28 09:00").is_ok());
+        for wrong in ["yarın", "", "25:00"] {
+            assert!(read_time(wrong).is_err());
+        }
+        for wrong in ["9", "24:00", "09:60", "a:b", "-1:00"] {
+            assert!(read_clock(wrong).is_err(), "{wrong}");
+        }
+    }
+}

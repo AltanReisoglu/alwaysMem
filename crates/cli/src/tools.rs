@@ -1,0 +1,434 @@
+//! What an agent can ask of its memory. MCP and `alwaysmem tool` both end up here.
+//!
+//! The comments on the fields are what a model reads about them, so change them with care.
+
+use alwaysmem_core::{
+    Added, Author, Begin, Context, End, Job, JobState, NewNote, NewObligation, Note, NoteKind,
+    Recorded, Ref, Scope, Store, TaskChange, clock,
+};
+use rmcp::schemars;
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+use crate::Result;
+use crate::show;
+
+const MOST_RESULTS: usize = 50;
+
+/// The same answer for a model to read and for a program to use.
+pub struct Reply {
+    pub text: String,
+    pub data: Value,
+}
+
+impl Reply {
+    fn new(text: impl Into<String>, data: Value) -> Result<Reply> {
+        let text = text.into();
+        Ok(Reply { text, data })
+    }
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Remember {
+    /// One fact, decision or constraint that makes sense on its own, in the user's language. Write full dates and paths instead of "yesterday" and "that file".
+    text: String,
+    /// `decision` for a way that was chosen, `constraint` for something that must be obeyed. By default `fact`.
+    #[serde(default)]
+    kind: NoteKind,
+    /// Why it was decided. A decision without it says so.
+    reason: Option<String>,
+    /// When or where it holds, if not always.
+    condition: Option<String>,
+    /// Numbers of the steps in the history that show it, such as k-12.
+    #[serde(default)]
+    sources: Vec<Ref>,
+    /// True if it holds in every project, such as a habit of the user. By default it belongs to this project.
+    #[serde(default)]
+    global: bool,
+    /// A few words to find it by that the text doesn't have, such as synonyms or its translation.
+    #[serde(default)]
+    tags: Vec<String>,
+    /// True to keep it out of the files that people read.
+    #[serde(default)]
+    private: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Recall {
+    /// Key words. Notes that match more of them, and rarer ones, come first.
+    query: String,
+    /// How many to return, up to 50. By default 8.
+    limit: Option<usize>,
+    /// True to look in other projects too.
+    #[serde(default)]
+    all_projects: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Recent {
+    /// How many to return, up to 50. By default 8.
+    limit: Option<usize>,
+    /// True to look in other projects too.
+    #[serde(default)]
+    all_projects: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Update {
+    /// Such as n-12.
+    id: Ref,
+    /// The whole new text.
+    text: String,
+    /// Why it changed.
+    reason: Option<String>,
+    /// Numbers of the steps in the history that show it, such as k-12.
+    #[serde(default)]
+    sources: Vec<Ref>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Forget {
+    /// Such as n-12.
+    id: Ref,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    /// Key words. Without any, the latest steps come first.
+    #[serde(default)]
+    query: String,
+    /// The number of one step, such as k-12, to read it whole.
+    id: Option<Ref>,
+    /// How many to return, up to 50. By default 8.
+    limit: Option<usize>,
+    /// True to look in other projects too.
+    #[serde(default)]
+    all_projects: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Tasks {
+    /// Such as g-12. Without it, all open tasks of this project.
+    id: Option<Ref>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+pub struct ChangeTask {
+    /// Such as g-12. Leave it out to begin a new task, which needs `goal`, `purpose` and `next`.
+    id: Option<Ref>,
+    #[serde(flatten)]
+    change: TaskChange,
+    /// Fields that don't exist, so that a wrong name is no silent loss.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: serde_json::Map<String, Value>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Obligations {
+    /// True to only get what is due now.
+    #[serde(default)]
+    due: bool,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Close {
+    /// Such as y-12.
+    id: Ref,
+    /// `kept`, or `cancelled` if the person no longer wants it.
+    how: End,
+    note: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BeginJob {
+    /// A name for this one job that stays the same however often you try, such as `release-1.4/tweet`. For a schedule its number, such as y-12.
+    key: String,
+    /// What the job does.
+    what: Option<String>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct FinishJob {
+    key: String,
+    /// `done`, `not_done` if you made sure that it didn't happen, or `unknown`.
+    state: JobState,
+    /// The number of the step that shows it, such as k-12.
+    source: Option<Ref>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Links {
+    /// Such as n-12, k-12, g-12, y-12, person:Ali or file:/full/path.
+    what: String,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Report {
+    /// The note that is wrong, such as n-12. Leave it out if something is missing.
+    note: Option<Ref>,
+    /// What is wrong or missing.
+    problem: String,
+    /// Numbers of the steps in the history that show it, such as k-12.
+    #[serde(default)]
+    sources: Vec<Ref>,
+}
+
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct Suggest {
+    /// The rule as it would stand in the file.
+    text: String,
+}
+
+/// Runs the tool with this name.
+pub fn call(store: &mut Store, context: &Context, name: &str, input: Value) -> Result<Reply> {
+    fn read<T: DeserializeOwned>(input: Value) -> Result<T> {
+        Ok(serde_json::from_value(input)?)
+    }
+    match name {
+        "remember" => remember(store, context, read(input)?),
+        "recall" => recall(store, context, read(input)?),
+        "recent" => recent(store, context, read(input)?),
+        "update" => update(store, read(input)?),
+        "forget" => forget(store, read(input)?),
+        "history" => history(store, context, read(input)?),
+        "tasks" => tasks(store, context, read(input)?),
+        "change_task" => change_task(store, context, read(input)?),
+        "obligations" => obligations(store, context, read(input)?),
+        "owe" => owe(store, context, read(input)?),
+        "close" => close(store, read(input)?),
+        "begin" => begin(store, context, read(input)?),
+        "finish" => finish(store, context, read(input)?),
+        "links" => links(store, read(input)?),
+        "report" => report(store, context, read(input)?),
+        "suggest_preference" => suggest_preference(store, context, read(input)?),
+        _ => Err(format!("there is no tool {name:?}. `alwaysmem tools` lists them").into()),
+    }
+}
+
+pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result<Reply> {
+    let mut context = context.clone();
+    if input.global {
+        context.project = None;
+    }
+    let note = NewNote {
+        text: input.text,
+        kind: input.kind,
+        tags: input.tags,
+        reason: input.reason,
+        condition: input.condition,
+        sources: input.sources,
+        private: input.private,
+        ..NewNote::default()
+    };
+    added(store.add(&context, Author::Agent, note)?)
+}
+
+pub fn added(added: Added) -> Result<Reply> {
+    let id = added.id();
+    let (text, new) = match added {
+        Added::New { redacted, .. } if redacted => (
+            format!(
+                "saved as {id}, without the secret in it: passwords and keys don't belong here"
+            ),
+            true,
+        ),
+        Added::New { .. } => (format!("saved as {id}"), true),
+        Added::Existing(_) => (format!("already saved as {id}"), false),
+    };
+    Reply::new(text, json!({"id": id, "new": new}))
+}
+
+pub fn recall(store: &mut Store, context: &Context, input: Recall) -> Result<Reply> {
+    let scope = scope(context, input.all_projects);
+    notes(store.search(&input.query, scope, clamp(input.limit))?)
+}
+
+pub fn recent(store: &mut Store, context: &Context, input: Recent) -> Result<Reply> {
+    let scope = scope(context, input.all_projects);
+    notes(store.recent(scope, clamp(input.limit))?)
+}
+
+fn notes(notes: Vec<Note>) -> Result<Reply> {
+    Reply::new(show::notes(&notes), json!({"notes": notes}))
+}
+
+pub fn update(store: &mut Store, input: Update) -> Result<Reply> {
+    let note = NewNote {
+        text: input.text,
+        reason: input.reason,
+        sources: input.sources,
+        ..NewNote::default()
+    };
+    let new = store.update(input.id, Author::Agent, note)?.id();
+    Reply::new(
+        format!("{new} takes the place of {}", input.id),
+        json!({"id": new, "replaces": input.id}),
+    )
+}
+
+pub fn forget(store: &mut Store, input: Forget) -> Result<Reply> {
+    store.forget(input.id, Author::Agent)?;
+    Reply::new(format!("forgot {}", input.id), json!({"forgot": input.id}))
+}
+
+pub fn history(store: &mut Store, context: &Context, input: History) -> Result<Reply> {
+    if let Some(id) = input.id {
+        let step = store.step(id)?;
+        return Reply::new(
+            serde_json::to_string_pretty(&step)?,
+            json!({"steps": [step]}),
+        );
+    }
+    let scope = scope(context, input.all_projects);
+    let steps = store.history(&input.query, scope, clamp(input.limit))?;
+    let lines: Vec<String> = steps.iter().map(|step: &Recorded| step.line(600)).collect();
+    let text = if lines.is_empty() {
+        "no steps found".to_owned()
+    } else {
+        lines.join("\n")
+    };
+    Reply::new(text, json!({"steps": steps}))
+}
+
+pub fn tasks(store: &mut Store, context: &Context, input: Tasks) -> Result<Reply> {
+    let tasks = match input.id {
+        Some(id) => vec![store.task(id)?],
+        None => store.open_tasks(scope(context, false))?,
+    };
+    Reply::new(show::tasks(&tasks), json!({"tasks": tasks}))
+}
+
+pub fn change_task(store: &mut Store, context: &Context, input: ChangeTask) -> Result<Reply> {
+    if let Some(name) = input.unknown.keys().next() {
+        return Err(format!(
+            "a task has no field `{name}`. It has goal, purpose, next, items, requirements, proposals, questions, \
+             answered, tried, settings and closed"
+        )
+        .into());
+    }
+    let task = store.change_task(context, input.id, input.change)?;
+    let text = match task.task.closed {
+        Some(_) => format!("closed {}", task.id),
+        None => format!("{} is up to date. Next: {}", task.id, task.task.next),
+    };
+    Reply::new(text, json!({"task": task}))
+}
+
+pub fn obligations(store: &mut Store, context: &Context, input: Obligations) -> Result<Reply> {
+    let scope = scope(context, false);
+    let (due, next) = store.due(scope)?;
+    let open = if input.due {
+        Vec::new()
+    } else {
+        store.open_obligations(scope)?
+    };
+    let text = show::obligations(&due, &open);
+    Reply::new(text, json!({"due": due, "open": open, "next": next}))
+}
+
+pub fn owe(store: &mut Store, context: &Context, input: NewObligation) -> Result<Reply> {
+    let id = store.add_obligation(context, Author::Agent, input)?;
+    Reply::new(format!("noted as {id}"), json!({"id": id}))
+}
+
+pub fn close(store: &mut Store, input: Close) -> Result<Reply> {
+    store.close_obligation(input.id, Author::Agent, input.how, input.note)?;
+    Reply::new(format!("closed {}", input.id), json!({"closed": input.id}))
+}
+
+pub fn begin(store: &mut Store, context: &Context, input: BeginJob) -> Result<Reply> {
+    match store.begin(
+        context,
+        Author::Agent,
+        &input.key,
+        input.what.as_deref(),
+        false,
+    )? {
+        Begin::Go(key) => Reply::new(
+            format!("Go ahead. When you know how it went, finish the key {key:?}."),
+            json!({"go": true, "key": key}),
+        ),
+        Begin::Done(job) => refused(&job, "It was done already, so don't do it again"),
+        Begin::Unknown(job) => refused(
+            &job,
+            "It began before and nobody knows what came of it. Find out whether it happened, and then finish \
+             the key as done or not_done. After not_done you can begin again",
+        ),
+    }
+}
+
+fn refused(job: &Job, why: &str) -> Result<Reply> {
+    Reply::new(
+        format!("Stop. {why}. Key {:?}, {}.", job.key, clock::local(job.at)),
+        json!({"go": false, "key": job.key, "job": job}),
+    )
+}
+
+pub fn finish(store: &mut Store, context: &Context, input: FinishJob) -> Result<Reply> {
+    let job = store.finish(
+        context,
+        Author::Agent,
+        &input.key,
+        input.state,
+        input.source,
+    )?;
+    Reply::new(
+        format!("{:?} is {}", job.key, job.state.name()),
+        json!({"job": job}),
+    )
+}
+
+pub fn links(store: &mut Store, input: Links) -> Result<Reply> {
+    let links = store.links(input.what.trim())?;
+    let lines: Vec<String> = links
+        .iter()
+        .map(|(origin, kind, target)| format!("{origin} {kind} {target}"))
+        .collect();
+    let text = if lines.is_empty() {
+        format!("no links from or to {}", input.what)
+    } else {
+        lines.join("\n")
+    };
+    Reply::new(text, json!({"links": links}))
+}
+
+pub fn report(store: &mut Store, context: &Context, input: Report) -> Result<Reply> {
+    let id = store.report(context, input.note, &input.problem, &input.sources)?;
+    Reply::new(format!("reported as {id}"), json!({"id": id}))
+}
+
+pub fn suggest_preference(store: &mut Store, context: &Context, input: Suggest) -> Result<Reply> {
+    let id = store.suggest_preference(context, &input.text)?;
+    Reply::new(
+        format!("suggested as {id}. Only the user can put it into the preferences"),
+        json!({"id": id}),
+    )
+}
+
+fn scope(context: &Context, everywhere: bool) -> Scope<'_> {
+    if everywhere {
+        Scope::Everything
+    } else {
+        Scope::Project(context.project.as_deref())
+    }
+}
+
+fn clamp(limit: Option<usize>) -> usize {
+    limit.unwrap_or(8).clamp(1, MOST_RESULTS)
+}

@@ -1,7 +1,9 @@
 //! BM25 over folded words. Words also match their inflected forms, because Turkish puts most
 //! grammar in suffixes: `kitap` finds `kitabı` and `kitaplarım`.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
+
+use crate::error::Result;
 
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
@@ -15,89 +17,60 @@ const STOP_WORDS: &[&str] = &[
     "su", "ve", "veya", "ya",
 ];
 
-#[derive(Default)]
-pub struct Index {
-    /// Word to memory to count. It is ordered, so that words with the same start are neighbours.
-    postings: BTreeMap<String, HashMap<u64, u32>>,
-    lengths: HashMap<u64, usize>,
-    total_length: usize,
+/// Where the counts come from.
+pub(crate) trait Postings {
+    /// How many texts there are, and how many words they have together.
+    fn totals(&self) -> Result<(u64, u64)>;
+    /// The words that begin with `start`, with a text that has them, its length, and how often it has them.
+    fn starting_with(&self, start: &str) -> Result<Vec<Posting>>;
 }
 
-impl Index {
-    pub fn insert(&mut self, id: u64, text: &str) {
-        let words = words(text);
-        self.lengths.insert(id, words.len());
-        self.total_length += words.len();
-        for word in words {
-            *self
-                .postings
-                .entry(word)
-                .or_default()
-                .entry(id)
-                .or_default() += 1;
-        }
-    }
+pub(crate) struct Posting {
+    pub word: String,
+    pub id: u64,
+    pub length: u64,
+    pub times: u32,
+}
 
-    /// `text` has to be what `insert` was given for `id`.
-    pub fn remove(&mut self, id: u64, text: &str) {
-        self.total_length -= self.lengths.remove(&id).unwrap_or(0);
-        for word in words(text) {
-            if let Some(found) = self.postings.get_mut(&word) {
-                found.remove(&id);
-                if found.is_empty() {
-                    self.postings.remove(&word);
-                }
-            }
-        }
-    }
-
-    /// The memories that match any word of `query`, with their scores, in no order.
-    pub fn search(&self, query: &str) -> HashMap<u64, f64> {
-        let all: HashSet<String> = words(query).into_iter().collect();
-        let mut wanted: Vec<&String> = all
-            .iter()
-            .filter(|word| !STOP_WORDS.contains(&word.as_str()))
-            .collect();
-        if wanted.is_empty() {
-            wanted = all.iter().collect();
-        }
-
-        let count = self.lengths.len() as f64;
-        let average = self.total_length as f64 / count.max(1.0);
-        let mut scores = HashMap::new();
-        for word in wanted {
-            let matches = self.matches(word);
-            let found_in = matches.len() as f64;
-            let rarity = (1.0 + (count - found_in + 0.5) / (found_in + 0.5)).ln();
-            for (id, frequency) in matches {
-                let length = self.lengths[&id] as f64;
-                let dampened =
-                    frequency * (K1 + 1.0) / (frequency + K1 * (1.0 - B + B * length / average));
-                *scores.entry(id).or_insert(0.0) += rarity * dampened;
-            }
-        }
-        scores
-    }
-
-    /// How often each memory has `word`, where an inflected form counts as less than one.
-    fn matches(&self, word: &str) -> HashMap<u64, f64> {
-        let mut found = HashMap::new();
+/// The texts that match any word of `query`, with their scores, in no order.
+pub(crate) fn search(postings: &impl Postings, query: &str) -> Result<HashMap<u64, f64>> {
+    let (count, total_length) = postings.totals()?;
+    let (count, average) = (count as f64, total_length as f64 / count.max(1) as f64);
+    let mut scores = HashMap::new();
+    for word in wanted(query) {
         // Forms of a word share their first three letters. A shorter word only matches itself.
         let start: String = word.chars().take(3).collect();
-        for (other, postings) in self
-            .postings
-            .range(start.clone()..)
-            .take_while(|(other, _)| other.starts_with(&start))
-        {
-            let affinity = affinity(word, other);
+        // How often each text has the word, where an inflected form counts as less than one.
+        let mut found: HashMap<u64, (f64, f64)> = HashMap::new();
+        for posting in postings.starting_with(&start)? {
+            let affinity = affinity(&word, &posting.word);
             if affinity > 0.0 {
-                for (&id, &times) in postings {
-                    *found.entry(id).or_insert(0.0) += affinity * f64::from(times);
-                }
+                found
+                    .entry(posting.id)
+                    .or_insert((0.0, posting.length as f64))
+                    .0 += affinity * f64::from(posting.times);
             }
         }
-        found
+        let found_in = found.len() as f64;
+        let rarity = (1.0 + (count - found_in + 0.5) / (found_in + 0.5)).ln();
+        for (id, (frequency, length)) in found {
+            let dampened =
+                frequency * (K1 + 1.0) / (frequency + K1 * (1.0 - B + B * length / average));
+            *scores.entry(id).or_insert(0.0) += rarity * dampened;
+        }
     }
+    Ok(scores)
+}
+
+/// The words of a query that say something, each once. If none does, all of them.
+pub(crate) fn wanted(query: &str) -> BTreeSet<String> {
+    let all: BTreeSet<String> = words(query).into_iter().collect();
+    let telling: BTreeSet<String> = all
+        .iter()
+        .filter(|word| !STOP_WORDS.contains(&word.as_str()))
+        .cloned()
+        .collect();
+    if telling.is_empty() { all } else { telling }
 }
 
 /// How likely two folded words are forms of the same one, from 0 to 1.
@@ -135,9 +108,16 @@ fn affinity(a: &str, b: &str) -> f64 {
 }
 
 /// The words of a text, lowercase and without Turkish accents, so `IŞIK`, `ışık` and `isik` are the same.
-fn words(text: &str) -> Vec<String> {
-    let folded: String = text
-        .chars()
+pub(crate) fn words(text: &str) -> Vec<String> {
+    fold(text)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+pub(crate) fn fold(text: &str) -> String {
+    text.chars()
         .flat_map(char::to_lowercase)
         .filter(|&c| c != '\u{307}') // İ in lowercase is an i and this dot.
         .map(|c| match c {
@@ -150,11 +130,6 @@ fn words(text: &str) -> Vec<String> {
             'â' => 'a',
             other => other,
         })
-        .collect();
-    folded
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_owned)
         .collect()
 }
 
@@ -195,25 +170,9 @@ mod tests {
     }
 
     #[test]
-    fn removing_leaves_nothing() {
-        let mut index = Index::default();
-        index.insert(1, "bir iki iki");
-        index.remove(1, "bir iki iki");
-        assert!(index.postings.is_empty() && index.lengths.is_empty() && index.total_length == 0);
-    }
-
-    #[test]
-    fn stop_words_do_not_match_alone() {
-        let mut index = Index::default();
-        index.insert(1, "bu bir deneme");
-        index.insert(2, "postgres portu 5433");
-        assert_eq!(
-            index
-                .search("postgres için bu port ne")
-                .into_keys()
-                .collect::<Vec<_>>(),
-            [2]
-        );
-        assert_eq!(index.search("bu").into_keys().collect::<Vec<_>>(), [1]);
+    fn stop_words_only_count_alone() {
+        let wanted = |query| wanted(query).into_iter().collect::<Vec<_>>();
+        assert_eq!(wanted("postgres için bu port ne"), ["port", "postgres"]);
+        assert_eq!(wanted("bu"), ["bu"]);
     }
 }

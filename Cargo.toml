@@ -14,3 +14,7 @@ serde_json = "1.0.157"
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
+
+# The tests start the program thousands of times.
+[profile.dev.package."*"]
+opt-level = 2

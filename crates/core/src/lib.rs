@@ -1,8 +1,37 @@
-//! Memories in an append-only log, with a search index in RAM.
+//! alwaysMem: a memory for agents that stay on.
 //!
-//! The log is the only source of truth: the index is rebuilt from it on open.
+//! The log is the only source of truth. Everything else is built from it, and can be built again.
 
+mod agent;
+pub mod clock;
+mod content;
+mod erase;
+mod error;
+mod event;
+mod import;
+mod log;
+mod notes;
+mod obligations;
+pub mod ontology;
+mod packet;
+mod preferences;
+pub mod redact;
+mod render;
 mod search;
 mod store;
+mod tasks;
+mod trace;
+mod view;
 
-pub use store::{Added, Error, MAX_TEXT_BYTES, Memory, Result, Scope, Store};
+pub use agent::{Answer, Input, Moment};
+pub use erase::{ErasePlan, EraseRequest};
+pub use error::{Error, Result};
+pub use event::{Author, Context, Kind, Ref};
+pub use notes::{Added, MAX_TEXT_BYTES, NewNote, Note, NoteKind, Scope};
+pub use obligations::{
+    Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,
+};
+pub use packet::{DEFAULT_ROOM, describe_task};
+pub use store::{MEMORY_VERSION, Store};
+pub use tasks::{Attempt, Closed, Item, Outcome, Status, StoredTask, Task, TaskChange};
+pub use trace::{Recorded, Step};
