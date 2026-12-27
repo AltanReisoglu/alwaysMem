@@ -202,8 +202,9 @@ pub(crate) fn ask(
     Ok((!texts.is_empty()).then(|| {
         let text = format!(
             "alwaysmem stopped this step once, because it looks like what does this:\n{}\nIf the step is something \
-             else, run it again as it is. It will go through and count for none of them. What was done must not be \
-             done twice. To do now what isn't due yet, `begin` its key first.",
+             else, such as a look at how that went, run it again as it is. It will go through and count for none of \
+             them. What was done, or may have been, must not be done twice: find out, and finish its key as done or \
+             not_done. To do now what isn't due yet, `begin` its key first.",
             texts.join("\n")
         );
         (text, asked)

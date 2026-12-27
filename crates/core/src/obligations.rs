@@ -108,7 +108,7 @@ pub struct NewObligation {
     /// The key of a job. The same key never starts twice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
-    /// A piece of the command that does it and that nothing else has, such as `gh pr create`. A step that runs this counts as the job. Leave it out if other steps look the same, as `./send.sh ali` is there in every message to Ali. Then `begin` the key right before you do it.
+    /// A piece of the command that does it and that nothing else has, such as `gh pr create`. A step that runs this counts as the job. Leave it out if other steps look the same, as `./send.sh ali` is there in every message to Ali. The same goes for `./report.sh`, if `./report.sh --status` only looks. Then `begin` the key right before you do it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matches: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -527,8 +527,9 @@ pub(crate) enum Guess {
         key: String,
         is_foreign: bool,
     },
-    /// It has a piece in common with these, but another step did them, or their time hasn't come. If the step was
-    /// taken for one that is still to come, that would never happen.
+    /// It has a piece in common with these, but another step did or began them, or their time hasn't come. If the step
+    /// was taken for one that is still to come, that would never happen. And if nobody knows what came of one, a step
+    /// like it may be the way to find out.
     Like(Vec<Lookalike>),
 }
 
@@ -559,50 +560,44 @@ pub(crate) fn guess(
         };
         let owed = one(db, id)?;
         let is_foreign = people::is_kept(db, id)?;
-        let job = heard_job(db, project, &key)?;
-        let text = match (&job, &owed.what.due) {
-            (Some(job), _) if job.state == JobState::Done => {
-                if did(db, project, &key)? == Some(number) {
-                    return Ok(Guess::Job { key, is_foreign });
-                }
-                match is_foreign {
-                    true => format!(
-                        "- something that somebody else asked for, which was done at {}",
-                        local(job.at)
-                    ),
-                    false => format!(
-                        "- {:?} (key {key:?}), which was done at {}",
-                        cut(&owed.what.what, MOST_TOLD),
-                        local(job.at)
-                    ),
-                }
-            }
-            (
-                None
-                | Some(Job {
-                    state: JobState::NotDone,
-                    ..
-                }),
-                Some(due),
-            ) if read_time(due)?.as_millisecond() > now as i64 => match is_foreign {
-                true => "- something that somebody else asked for, which isn't due yet".to_owned(),
-                false => format!(
-                    "- {:?} (key {key:?}), which isn't due before {}",
-                    cut(&owed.what.what, MOST_TOLD),
-                    local(read_time(due)?.as_millisecond().max(0) as u64)
-                ),
-            },
-            _ => return Ok(Guess::Job { key, is_foreign }),
-        };
-        let state = match job {
-            Some(job) => job.state.name(),
-            None => "early",
+        let job = heard_job(db, project, &key)?.filter(|job| job.state != JobState::NotDone);
+        let due = match &owed.what.due {
+            Some(due) => read_time(due)?.as_millisecond().max(0) as u64,
+            None => 0,
         };
         // The key itself can be about somebody else.
         let time = key.strip_prefix(&id.to_string()).unwrap_or_default();
+        let (state, about) = match &job {
+            None if due > now => (
+                match is_foreign {
+                    true => "isn't due yet".to_owned(),
+                    false => format!("isn't due before {}", local(due)),
+                },
+                "early".to_owned(),
+            ),
+            None => return Ok(Guess::Job { key, is_foreign }),
+            Some(job) if is_announced(db, job)? || did(db, project, &key)? == Some(number) => {
+                return Ok(Guess::Job { key, is_foreign });
+            }
+            Some(job) if job.state == JobState::Done => {
+                (format!("was done at {}", local(job.at)), "done".to_owned())
+            }
+            // Here every other step is asked about, since one of them could be the second time.
+            Some(job) => (
+                format!(
+                    "began at {}, and nobody knows what came of it",
+                    local(job.at)
+                ),
+                format!("unknown:{number}"),
+            ),
+        };
+        let what = match is_foreign {
+            true => "something that somebody else asked for".to_owned(),
+            false => format!("{:?} (key {key:?})", cut(&owed.what.what, MOST_TOLD)),
+        };
         like.push(Lookalike {
-            about: format!("{id}{time}:{state}"),
-            text,
+            about: format!("{id}{time}:{about}"),
+            text: format!("- {what}, which {state}"),
         });
     }
     Ok(match like.is_empty() {

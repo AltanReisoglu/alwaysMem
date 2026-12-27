@@ -323,6 +323,38 @@ fn a_step_that_only_looks_like_a_job_does_not_do_it() {
 }
 
 #[test]
+fn an_agent_can_look_what_came_of_a_job() {
+    let mut it = Fixture::new();
+    it.owe(json!({"kind": "job", "what": "rapor", "key": "rapor", "matches": "./rapor.sh"}));
+    let step =
+        |text: &str| json!({"tool": "Bash", "input": {"command": format!("./rapor.sh {text}")}});
+    assert!(it.moment(Moment::Before, step("'iyi'")).allow);
+    // It died there.
+    it.reopen();
+    it.wake();
+    assert!(!it.moment(Moment::Before, step("'iyi'")).allow);
+    let asked = it.moment(Moment::Before, step("--durum"));
+    let reason = asked.reason.unwrap();
+    assert!(
+        !asked.allow && reason.contains("nobody knows what came of it"),
+        "{reason}"
+    );
+    it.pass(5_000);
+    assert!(it.moment(Moment::Before, step("--durum")).allow);
+    let mut looked = step("--durum");
+    looked["ok"] = true.into();
+    assert_eq!(it.moment(Moment::After, looked).context, "");
+    // Each step that may be the second time is asked about, and the same one never goes through.
+    assert!(!it.moment(Moment::Before, step("'çok iyi'")).allow);
+    it.pass(5_000);
+    assert!(!it.moment(Moment::Before, step("'iyi'")).allow);
+    it.store
+        .finish(&project(), Author::Agent, "rapor", JobState::Done, None)
+        .unwrap();
+    assert!(!it.moment(Moment::Before, step("'iyi'")).allow);
+}
+
+#[test]
 fn a_job_can_be_done_before_it_is_due() {
     let mut it = Fixture::new();
     it.owe(json!({"kind": "job", "what": "rapor", "key": "rapor", "matches": "./gonder.sh", "due": "2026-12-01T08:00:00Z"}));

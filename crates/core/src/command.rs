@@ -51,7 +51,16 @@ const LOOKING: &[&str] = &[
     "which",
 ];
 
-/// Whether this input does what the pattern says, and doesn't just name it as `cat send.sh` does.
+/// Programs that run a text which they are given.
+const RUNNING_TEXTS: &[&str] = &[
+    "bash", "dash", "eval", "fish", "ksh", "node", "parallel", "perl", "python", "python3", "ruby",
+    "sh", "ssh", "su", "watch", "xargs", "zsh",
+];
+
+/// With one of these a program only says what it would do.
+const ONLY_SAYING: &[&str] = &["--dry-run", "--help"];
+
+/// Whether this input does what the pattern says, and doesn't just name it as `cat send.sh` or a message about it does.
 pub(crate) fn does(input: &Value, pattern: &str) -> bool {
     let pattern = squeeze(pattern);
     let Some(command) = text(input) else {
@@ -60,17 +69,123 @@ pub(crate) fn does(input: &Value, pattern: &str) -> bool {
     if !squeeze(command).contains(&pattern) {
         return false;
     }
-    let mut parts = command
-        .split(['\n', ';', '&', '|', '(', ')'])
-        .map(squeeze)
-        .filter(|part| part.contains(&pattern))
-        .peekable();
-    parts.peek().is_none() // The pattern itself has several parts.
-        || parts.any(|part| {
-            let words = words(&part);
-            words.join(" ").starts_with(&pattern)
-                || !program(&words).is_some_and(|first| LOOKING.contains(&first))
+    let is_read_by_a_shell = |line: &str| {
+        line.contains("<<")
+            && line.split('|').any(|part| {
+                program(&words(part)).is_some_and(|first| RUNNING_TEXTS.contains(&first))
+            })
+    };
+    let command = match command.lines().any(is_read_by_a_shell) {
+        true => command.to_owned(),
+        false => without_texts(command),
+    };
+    let parts = whole_parts(&command);
+    // If no part has it, the pattern itself has several.
+    !parts.iter().any(|part| part.contains(&pattern)) && squeeze(&command).contains(&pattern)
+        || parts.iter().any(|part| part_does(part, &pattern))
+}
+
+fn part_does(part: &str, pattern: &str) -> bool {
+    let words = words(part);
+    let program = program(&words).unwrap_or_default();
+    let is_said = |at: usize| {
+        // A text that begins with it may be run. One that has it somewhere in between is about it.
+        quote_at(part, at).is_some_and(|open| !self::words(&part[open + 1..at]).is_empty())
+    };
+    (words.join(" ").starts_with(pattern)
+        || !LOOKING.contains(&program)
+            && part
+                .match_indices(pattern)
+                .any(|(at, _)| RUNNING_TEXTS.contains(&program) || !is_said(at)))
+        && !ONLY_SAYING.iter().any(|flag| {
+            part.match_indices(flag).any(|(at, _)| {
+                let after = part[at + flag.len()..].chars().next();
+                after.is_none_or(char::is_whitespace) && quote_at(part, at).is_none()
+            })
         })
+}
+
+/// The commands in a command, each with the texts in its quotes. What a shell runs inside of double quotes is a part
+/// of its own.
+fn whole_parts(command: &str) -> Vec<String> {
+    let mut parts = vec![String::new()];
+    let mut inner = Vec::new();
+    let mut quote = None;
+    let mut rest = command.char_indices();
+    while let Some((at, c)) = rest.next() {
+        let is_run = c == '`' || command[at..].starts_with("$(");
+        match (c, quote) {
+            ('\\', None | Some('"')) => {
+                push(&mut parts, c);
+                if let Some((_, next)) = rest.next() {
+                    push(&mut parts, next);
+                }
+                continue;
+            }
+            (_, Some('"')) if is_run => {
+                let from = at + if c == '`' { 1 } else { 2 };
+                let length = length_of_run(&command[from..], c == '`');
+                inner.extend(whole_parts(&command[from..from + length]));
+                push(&mut parts, ' ');
+                while rest.offset() <= from + length && rest.next().is_some() {}
+                continue;
+            }
+            ('\'' | '"', None) => quote = Some(c),
+            (_, Some(open)) if c == open => quote = None,
+            ('\n' | ';' | '&' | '|' | '(' | ')' | '`', None) => {
+                parts.push(String::new());
+                continue;
+            }
+            _ => {}
+        }
+        push(&mut parts, c);
+    }
+    if quote.is_some() {
+        // An apostrophe in a comment is no quote.
+        parts = command
+            .split(['\n', ';', '&', '|', '(', ')'])
+            .map(|part| part.replace(['\'', '"'], " "))
+            .collect();
+    }
+    parts.extend(inner);
+    parts.iter().map(|part| squeeze(part)).collect()
+}
+
+fn push(parts: &mut [String], c: char) {
+    if let Some(last) = parts.last_mut() {
+        last.push(c);
+    }
+}
+
+/// How long it goes on until the bracket or the backtick that ends it.
+fn length_of_run(text: &str, is_backtick: bool) -> usize {
+    let mut depth = 0;
+    for (at, c) in text.char_indices() {
+        match c {
+            '`' if is_backtick => return at,
+            '(' if !is_backtick => depth += 1,
+            ')' if !is_backtick && depth == 0 => return at,
+            ')' if !is_backtick => depth -= 1,
+            _ => {}
+        }
+    }
+    text.len()
+}
+
+/// Where the quote opened that this place is in.
+fn quote_at(part: &str, place: usize) -> Option<usize> {
+    let mut open: Option<(usize, char)> = None;
+    let mut escaped = false;
+    for (at, c) in part[..place].char_indices() {
+        match (c, open) {
+            _ if std::mem::take(&mut escaped) => {}
+            ('\\', None | Some((_, '"'))) => escaped = true,
+            ('\'' | '"', None) => open = Some((at, c)),
+            (_, Some((_, quote))) if c == quote => open = None,
+            _ => {}
+        }
+    }
+    open.map(|(at, _)| at)
 }
 
 /// The input of a step without the `alwaysmem once <key> --` around its command.
@@ -478,6 +593,56 @@ mod tests {
             ("if [ -f a ]; then rm a; fi", 1),
         ] {
             assert_eq!(changes(command), wanted, "{command}");
+        }
+    }
+
+    #[test]
+    fn knows_a_command_from_a_word_about_it() {
+        let report = "./report.sh";
+        for (command, pattern, wanted) in [
+            ("./report.sh 'all good'", report, true),
+            ("\"./report.sh\" today", report, true),
+            ("cd a && timeout 9 ./report.sh", report, true),
+            ("bash -c 'cd a; FOO=1 ./report.sh'", report, true),
+            ("bash -lc \"echo now, then ./report.sh\"", report, true),
+            ("echo \"$(./report.sh today)\"", report, true),
+            (
+                "./send.sh ali \"it says: $(cat a; ./report.sh)\" b",
+                report,
+                true,
+            ),
+            ("bash <<'E'\n./report.sh\nE", report, true),
+            (
+                "python -c \"os.system('gh pr create')\"",
+                "gh pr create",
+                true,
+            ),
+            ("gh pr create -t 'what --help says'", "gh pr create", true),
+            ("./send.sh ali \"now\"", "send.sh ali \"now", true),
+            ("a.sh && b.sh", "a.sh && b.sh", true),
+            ("./report.sh # don't", report, true),
+            (
+                "./send.sh ali 'I publish it with ./report.sh at six'",
+                report,
+                false,
+            ),
+            ("./send.sh ali \"Done; ./report.sh ran\"", report, false),
+            (
+                "./send.sh ali \"say \\\"a\\\" (./report.sh)\"",
+                report,
+                false,
+            ),
+            (
+                "./send.sh ali \"$(cat <<'E'\n./report.sh ran\nE\n)\"",
+                report,
+                false,
+            ),
+            ("cat > notes.md <<E\n./report.sh\nE", report, false),
+            ("./report.sh --help", report, false),
+            ("gh pr create --dry-run -t a", "gh pr create", false),
+            ("ls; cat ./report.sh", report, false),
+        ] {
+            assert_eq!(does(&command.into(), pattern), wanted, "{command}");
         }
     }
 

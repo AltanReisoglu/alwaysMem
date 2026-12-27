@@ -119,7 +119,7 @@ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
 - İş bittiyse komut bir daha çalışmaz.
 - Ajan iş ortasında öldüyse sonuç **belirsiz** olur. alwaysMem tahmin etmez, önce gerçekten olup olmadığına bakılmasını ister. Sonra `alwaysmem job rapor/2026-12 done` veya `not-done` denir.
 - Ajan yükümlülüğü yazarken işin komutunu da verebilir (`matches`, örneğin `gh pr create`). O zaman iş, anahtarı söylenmese de tanınır. `cat` ve `grep` gibi yalnızca bakan komutlar sayılmaz.
-- Komut benziyor ama iş o olmayabilirse (vakti gelmemiş ya da başka bir adımla yapılmış), adım bir kez durdurulup sorulur. İkincisinde geçer ve işi yapılmış saymaz. Yapılmış bir işin aynısı ise geçmez.
+- Komut benziyor ama iş o olmayabilirse (vakti gelmemiş, başka bir adımla yapılmış ya da sonucu belirsiz), adım bir kez durdurulup sorulur. İkincisinde geçer ve işi yapılmış saymaz. Böylece ajan `./rapor.sh --durum` ile işin olup olmadığına bakabilir. Yapılmış bir işin aynısı ise geçmez.
 - Koruma, anahtarı bildirilmiş işler içindir. Ajanın haber vermeden yaptığı işi durduramaz.
 
 ## Takılınca veya kural çiğnenmek üzereyken
