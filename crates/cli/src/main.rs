@@ -47,6 +47,9 @@ enum Command {
         /// Why it was decided
         #[arg(short, long)]
         reason: Option<String>,
+        /// Tell a constraint again right before a step that does this, such as "git push"
+        #[arg(short, long)]
+        when: Option<String>,
         /// A word to find it by. Repeat it for more
         #[arg(short, long = "tag")]
         tags: Vec<String>,
@@ -236,6 +239,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             text,
             kind,
             reason,
+            when,
             tags,
             global,
             private,
@@ -248,6 +252,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
                     KindArgument::Constraint => NoteKind::Constraint,
                 },
                 reason,
+                when,
                 tags,
                 private,
                 ..NewNote::default()
@@ -467,6 +472,12 @@ fn show_status(store: &mut Store) -> Result<()> {
     println!("open tasks: {}", store.open_tasks(Scope::Everything)?.len());
     println!("due: {}", store.due(Scope::Everything)?.0.len());
     println!("preferences: {}", store.preferences_path().display());
+    for rule in store.preferences_with_steps() {
+        match rule.problem {
+            None => println!("told again before `{}`: {}", rule.when, rule.text),
+            Some(problem) => println!("never told again: {}, because {problem}", rule.text),
+        }
+    }
     for (id, text) in store.suggestions()? {
         println!("an agent suggests ({id}): {text}");
     }

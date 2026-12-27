@@ -173,6 +173,9 @@ fn write_note(text: &mut String, note: &Note) {
     if let Some(condition) = &note.condition {
         let _ = write!(text, ", {condition}");
     }
+    if let Some(when) = &note.when {
+        let _ = write!(text, "\n- Şundan önce hatırlatılır: `{when}`");
+    }
     let by = match note.by {
         Author::User => "kullanıcı",
         Author::Agent => "ajan",

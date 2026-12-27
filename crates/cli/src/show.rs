@@ -16,7 +16,11 @@ pub fn notes(notes: &[Note]) -> String {
             note.kind.name(),
             note.text
         );
-        for (name, value) in [("holds", &note.condition), ("reason", &note.reason)] {
+        for (name, value) in [
+            ("holds", &note.condition),
+            ("told again before", &note.when),
+            ("reason", &note.reason),
+        ] {
             if let Some(value) = value {
                 text.push_str(&format!("\n{name}: {value}"));
             }

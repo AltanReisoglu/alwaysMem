@@ -46,15 +46,18 @@ pub enum Rule {
     NeverWorked,
     /// The context was cut again and again without anything new.
     NoProgress,
+    /// Not something that was counted, but a rule of the user or a constraint that goes with a step.
+    Constraint,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 5] = [
+    pub const ALL: [Rule; 6] = [
         Rule::SameStep,
         Rule::SameResult,
         Rule::SameError,
         Rule::NeverWorked,
         Rule::NoProgress,
+        Rule::Constraint,
     ];
 
     pub fn name(self) -> &'static str {
@@ -64,6 +67,7 @@ impl Rule {
             Rule::SameError => "same_error",
             Rule::NeverWorked => "never_worked",
             Rule::NoProgress => "no_progress",
+            Rule::Constraint => "constraint",
         }
     }
 
@@ -76,7 +80,7 @@ impl Rule {
         match self {
             Rule::SameStep => 2,
             Rule::SameResult | Rule::SameError | Rule::NoProgress => 3,
-            Rule::NeverWorked => 1,
+            Rule::NeverWorked | Rule::Constraint => 1,
         }
     }
 }
@@ -739,7 +743,9 @@ pub(crate) fn choose(db: &Connection, run: i64, found: Vec<Finding>) -> Result<O
     if found.is_empty() {
         return Ok(None);
     }
-    let mut statement = db.prepare_cached("SELECT key, event, times FROM hinted WHERE run = ?1")?;
+    let mut statement = db.prepare_cached(
+        "SELECT key, event, times FROM hinted WHERE run = ?1 AND key NOT GLOB 'constraint:*'",
+    )?;
     let rows = statement.query_map([run], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
     let told: HashMap<String, (u64, usize)> = rows.collect::<rusqlite::Result<_>>()?;
     if let Some(last) = told.values().map(|(event, _)| *event).max() {
@@ -799,8 +805,10 @@ pub(crate) fn apply(
     match event.kind {
         Kind::Wake => {
             // What it was told before may be gone from its context.
-            db.prepare_cached("DELETE FROM hinted WHERE run = ?1 AND key GLOB 'never_worked:*'")?
-                .execute([run])?;
+            db.prepare_cached(
+                "DELETE FROM hinted WHERE run = ?1 AND (key GLOB 'never_worked:*' OR key GLOB 'constraint:*')",
+            )?
+            .execute([run])?;
             db.prepare_cached("INSERT OR REPLACE INTO woken VALUES (?1, ?2)")?
                 .execute(params![run, event.id])?;
             if data["source"] == "compact" {

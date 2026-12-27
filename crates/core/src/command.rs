@@ -1,6 +1,9 @@
 //! Reads what a step is about to run. This goes by the first word of each part of a command, so it is a good guess
 //! and no shell.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
 use serde_json::Value;
 
 use crate::trace::brief;
@@ -68,6 +71,18 @@ pub(crate) fn does(input: &Value, pattern: &str) -> bool {
             words.join(" ").starts_with(&pattern)
                 || !program(&words).is_some_and(|first| LOOKING.contains(&first))
         })
+}
+
+/// The input of a step without the `alwaysmem once <key> --` around its command.
+pub(crate) fn without_once(input: &Value) -> Value {
+    static ONCE: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"\balwaysmem\b[^\n;&|]*?\bonce\b[^\n;&|]*?\s--\s")
+            .expect("the pattern is tested")
+    });
+    match text(input) {
+        Some(command) => ONCE.replace_all(command, "").into(),
+        None => input.clone(),
+    }
 }
 
 pub(crate) fn squeeze(text: &str) -> String {

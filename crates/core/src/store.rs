@@ -264,6 +264,10 @@ impl Writer<'_> {
         &self.store.hints
     }
 
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+
     pub fn recorded(&self, ids: &[u64]) -> Result<Vec<Recorded>> {
         let found = trace::find(self.db(), ids)?;
         trace::tell(found, usize::MAX, |content| self.store.body(content))

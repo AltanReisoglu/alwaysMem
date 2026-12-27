@@ -41,6 +41,8 @@ pub struct Remember {
     reason: Option<String>,
     /// When or where it holds, if not always.
     condition: Option<String>,
+    /// Only for a `constraint` that goes with one kind of step: a piece of the command, such as `git push`, of the name of a tool, or of the path of a file that is written. Such a step is stopped once to tell you the constraint again.
+    when: Option<String>,
     /// Numbers of the steps in the history that show it, such as k-12.
     #[serde(default)]
     sources: Vec<Ref>,
@@ -232,6 +234,7 @@ pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result
         tags: input.tags,
         reason: input.reason,
         condition: input.condition,
+        when: input.when,
         sources: input.sources,
         private: input.private,
         ..NewNote::default()

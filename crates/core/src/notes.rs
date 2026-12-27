@@ -10,6 +10,7 @@ use serde_json::json;
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::ontology::LinkKind;
+use crate::rules;
 use crate::search::{self, Posting, Postings, fold, words};
 use crate::store::{Store, Writer};
 use crate::view;
@@ -53,6 +54,9 @@ pub struct NewNote {
     /// When or where it holds, if not always.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+    /// A piece of a command, such as `git push`. A constraint is told again right before a step that does it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
     /// The steps that show it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Ref>,
@@ -79,6 +83,8 @@ pub struct Note {
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Ref>,
     pub by: Author,
@@ -92,6 +98,24 @@ pub struct Note {
     pub reports: Vec<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+}
+
+impl NewNote {
+    /// What it leaves empty stays as it was.
+    fn or(mut self, before: Note) -> NewNote {
+        if self.kind == NoteKind::Fact {
+            self.kind = before.kind;
+        }
+        if self.tags.is_empty() {
+            self.tags = before.tags;
+        }
+        self.reason = self.reason.or(before.reason);
+        self.condition = self.condition.or(before.condition);
+        self.when = self.when.or(before.when);
+        self.private |= before.private;
+        self.created_at = Some(before.created_at);
+        self
+    }
 }
 
 impl Note {
@@ -158,39 +182,37 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        if let Some(id) = same {
-            return Ok(Added::Existing(Ref::Note(id)));
-        }
+        let (note, replaces) = match same.map(Ref::Note) {
+            None => (note, None),
+            Some(old) => {
+                let before = current(writer.db(), old)?;
+                if note.when.is_none() || note.when == before.when {
+                    return Ok(Added::Existing(old));
+                }
+                // The same rule, but now it goes with a step.
+                (note.or(before), Some(old))
+            }
+        };
         let id = Ref::Note(view::next_number(writer.db(), "last_n")?);
-        let redacted = save(&mut writer, context, by, id, note, None)?;
+        let redacted = save(&mut writer, context, by, id, note, replaces)?;
         Ok(Added::New { id, redacted })
     }
 
     /// Writes a new note that takes the place of `old`. What `note` leaves empty stays as it was.
-    pub fn update(&mut self, old: Ref, by: Author, mut note: NewNote) -> Result<Added> {
+    pub fn update(&mut self, old: Ref, by: Author, note: NewNote) -> Result<Added> {
         let mut writer = self.write()?;
         let before = current(writer.db(), old)?;
         if note.text.trim().is_empty() {
             return Err(Error::Empty);
         }
-        if note.kind == NoteKind::Fact {
-            note.kind = before.kind;
-        }
-        if note.tags.is_empty() {
-            note.tags = before.tags;
-        }
-        note.reason = note.reason.or(before.reason);
-        note.condition = note.condition.or(before.condition);
-        note.private |= before.private;
-        note.created_at = Some(before.created_at);
-        let note = checked(note)?;
-        if note.text == before.text {
+        if note.text.trim() == before.text {
             return Ok(Added::Existing(old));
         }
         let context = Context {
-            project: before.project,
+            project: before.project.clone(),
             ..Context::default()
         };
+        let note = checked(note.or(before))?;
         let id = Ref::Note(view::next_number(writer.db(), "last_n")?);
         let redacted = save(&mut writer, &context, by, id, note, Some(old))?;
         Ok(Added::New { id, redacted })
@@ -321,6 +343,16 @@ pub(crate) fn latest(db: &Connection, scope: Scope, limit: usize) -> Result<Vec<
     rows.map(|row| read_note(&row?)).collect()
 }
 
+/// The notes that are told again before a step.
+pub(crate) fn with_steps(db: &Connection, project: Option<&str>) -> Result<Vec<Note>> {
+    let mut statement = db.prepare_cached(
+        "SELECT note FROM note WHERE goes_with IS NOT NULL AND state = 'active'
+         AND (project IS NULL OR project IS ?1) ORDER BY id",
+    )?;
+    let rows = statement.query_map([project], |row| row.get::<_, String>(0))?;
+    rows.map(|row| read_note(&row?)).collect()
+}
+
 /// Folded texts of forgotten notes, which must not come back out of old steps either.
 pub(crate) fn hidden_texts(db: &Connection) -> Result<HashSet<String>> {
     let mut statement = db.prepare_cached("SELECT text FROM note WHERE state = 'forgotten'")?;
@@ -369,11 +401,17 @@ fn checked(mut note: NewNote) -> Result<NewNote> {
         }
     }
     note.tags = tags;
-    for field in [&mut note.reason, &mut note.condition] {
+    for field in [&mut note.reason, &mut note.condition, &mut note.when] {
         *field = field
             .take()
             .map(|text| text.trim().to_owned())
             .filter(|text| !text.is_empty());
+    }
+    if let Some(when) = &note.when {
+        if note.kind != NoteKind::Constraint {
+            return Error::invalid("only a note of the kind `constraint` can have `when`");
+        }
+        rules::check(when)?;
     }
     Ok(note)
 }
@@ -400,6 +438,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 project: body.context.project.clone(),
                 reason: new.reason,
                 condition: new.condition,
+                when: new.when,
                 sources: new.sources,
                 by: event.by,
                 created_at: new.created_at.unwrap_or(event.at),
@@ -456,7 +495,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
 fn insert(db: &Connection, id: u64, event: u64, note: &Note, withdrawn: bool) -> Result<()> {
     let words = words(&note.searchable());
     db.prepare_cached(
-        "INSERT OR REPLACE INTO note VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+        "INSERT OR REPLACE INTO note VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11)",
     )?
     .execute(params![
         id,
@@ -469,6 +508,7 @@ fn insert(db: &Connection, id: u64, event: u64, note: &Note, withdrawn: bool) ->
         note.created_at,
         note.updated_at,
         to_json(note),
+        note.when,
     ])?;
     if withdrawn {
         return Ok(());

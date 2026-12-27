@@ -140,7 +140,10 @@ impl Store {
             .partition(|note| note.kind == NoteKind::Constraint);
         let lines = constraints.iter().map(|note| Line {
             what: Some(note.id),
-            text: format!("- {} {}", note.id, note.text),
+            text: match &note.when {
+                Some(when) => format!("- {} {} (goes with `{when}`)", note.id, note.text),
+                None => format!("- {} {}", note.id, note.text),
+            },
         });
         builder.section(
             "Constraints",

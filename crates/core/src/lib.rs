@@ -20,6 +20,7 @@ mod preferences;
 pub mod redact;
 mod reflex;
 mod render;
+mod rules;
 mod search;
 mod store;
 mod tasks;
@@ -37,6 +38,7 @@ pub use obligations::{
 };
 pub use packet::{DEFAULT_ROOM, describe_task};
 pub use reflex::{Hint, Rule};
+pub use rules::Preference;
 pub use store::{MEMORY_VERSION, Store};
 pub use tasks::{Attempt, Closed, Item, Outcome, Status, StoredTask, Task, TaskChange};
 pub use trace::{Recorded, Step};

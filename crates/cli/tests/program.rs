@@ -612,7 +612,6 @@ fn answers_the_hooks_of_claude_code() {
     assert!(answer.get("hookSpecificOutput").is_none());
 }
 
-/// The agent that people are shown in the README.
 #[test]
 fn tells_claude_code_that_it_is_stuck() {
     let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
@@ -645,6 +644,42 @@ fn tells_claude_code_that_it_is_stuck() {
         context.contains("failed 4 times in the same way"),
         "{context}"
     );
+}
+
+#[test]
+fn a_rule_stops_claude_code_once() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let add = |arguments: &[&str]| {
+        let mut all = vec!["add", "Önce testleri çalıştır."];
+        all.extend(arguments);
+        run(data.path(), project.path(), &all)
+    };
+    let wrong = add(&["--when", "git push"]).unwrap_err();
+    assert!(wrong.contains("`constraint`"), "{wrong}");
+    add(&["--kind", "constraint", "--when", "git push"]).unwrap();
+    std::fs::write(data.path().join("preferences.md"), "- Sor. [when: git]\n").unwrap();
+    let status = run(data.path(), project.path(), &["status"]).unwrap();
+    assert!(status.contains("never told again: Sor."), "{status}");
+
+    let hook = |now: u64| {
+        let event = json!({"hook_event_name": "PreToolUse", "session_id": "a", "cwd": project.path(),
+            "tool_name": "Bash", "tool_input": {"command": "git push"}, "tool_use_id": now.to_string()});
+        let mut child = program(data.path(), project.path())
+            .arg("hook")
+            .env("ALWAYSMEM_NOW", now.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{event}").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let stopped: Value = serde_json::from_str(&hook(1_796_104_800_000)).unwrap();
+    let output = &stopped["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny");
+    let reason = output["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("Önce testleri çalıştır."), "{reason}");
+    assert_eq!(hook(1_796_104_805_000), "");
 }
 
 #[test]
@@ -692,6 +727,7 @@ fn replays_a_recorded_run() {
     );
 }
 
+/// The agent that people are shown in the README.
 #[test]
 fn the_example_in_python_works() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python");

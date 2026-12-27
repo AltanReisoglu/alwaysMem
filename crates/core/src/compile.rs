@@ -44,8 +44,8 @@ impl Default for Hints {
 /// A hint, with its words. They are empty if it is kept from the agent.
 pub(crate) struct Told {
     pub text: String,
-    hint: Hint,
-    keys: Vec<String>,
+    pub hint: Hint,
+    pub keys: Vec<String>,
 }
 
 impl Draft {
@@ -152,6 +152,7 @@ impl Writer<'_> {
             detail => format!(": {}", cut(detail, 200)),
         };
         Ok(Some(match finding.rule {
+            Rule::Constraint => return Ok(None), // These are told by `remind`.
             Rule::SameStep => format!(
                 "This step has now failed {times} times in the same way{error}. No other step has changed anything in \
                  between ({}).",

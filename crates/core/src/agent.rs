@@ -44,7 +44,7 @@ pub struct Input {
     pub output: Value,
     /// Whether the step went well.
     pub ok: Option<bool>,
-    /// Files that the step read or wrote.
+    /// Files that the step reads or writes.
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub task: Option<Ref>,
@@ -176,14 +176,26 @@ impl Store {
                     },
                     None => None,
                 };
-                if let Some(reason) = stopped {
+                let rules = match stopped {
+                    Some(_) => None,
+                    None => writer.remind(&context, &step)?,
+                };
+                if stopped.is_some() || rules.is_some() {
                     // It never ran, so it can't settle the job.
                     step.key = None;
-                    step.text = Some(format!("stopped: {reason}"));
+                    step.text = stopped
+                        .as_ref()
+                        .map(|reason| format!("stopped: {reason}"))
+                        .or(Some("stopped once, to repeat a rule".to_owned()));
                     let mut draft = Draft::new(Kind::After, Author::Code).body(&context, &step);
                     draft.ok = Some(false);
                     answer.allow = false;
-                    answer.reason = Some(reason);
+                    answer.reason = stopped;
+                    if let Some(rules) = rules {
+                        answer.reason = Some(rules.text.clone());
+                        draft.shown = rules.hint.about.clone();
+                        answer.hint = Some(draft.telling(rules));
+                    }
                     writer.append(draft)?.id
                 } else {
                     let mut draft = Draft::new(Kind::Before, Author::Agent).body(&context, &step);

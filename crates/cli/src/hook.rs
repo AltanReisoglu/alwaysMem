@@ -151,16 +151,14 @@ pub fn tool_step(tool: &str, input: &Value, is_over: bool) -> Input {
         input: input.clone(),
         ..Input::default()
     };
-    if is_over {
-        let path = ["file_path", "notebook_path"]
-            .iter()
-            .find_map(|field| input[field].as_str())
-            .map(str::to_owned);
-        match tool {
-            "Read" => step.reads.extend(path),
-            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => step.writes.extend(path),
-            _ => {}
-        }
+    let path = ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|field| input[field].as_str())
+        .map(str::to_owned);
+    match tool {
+        "Read" => step.reads.extend(path),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => step.writes.extend(path),
+        _ => {}
     }
     step
 }
