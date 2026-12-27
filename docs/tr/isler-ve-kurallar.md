@@ -1,6 +1,6 @@
 # İşler, sözler ve kurallar
 
-[← README](../README.md)
+[← README](../../README.tr.md) · [English](../jobs-and-rules.md)
 
 ## Bir iş iki kez yapılmasın
 

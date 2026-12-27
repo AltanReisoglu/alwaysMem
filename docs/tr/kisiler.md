@@ -1,6 +1,6 @@
 # Birden çok kişiyle konuşan ajan
 
-[← README](../README.md)
+[← README](../../README.tr.md) · [English](../people.md)
 
 Her anla birlikte `person` gönderin: değişmeyen bir ad veya numara. Ajanın o kişiyle konuşurken öğrendikleri, aldığı görevler ve verdiği sözler başkasına söylenmez.
 

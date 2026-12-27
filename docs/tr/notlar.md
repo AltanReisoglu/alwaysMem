@@ -1,6 +1,6 @@
 # Notlar
 
-[← README](../README.md)
+[← README](../../README.tr.md) · [English](../notes.md)
 
 ## Terminalden kullanım
 
@@ -22,7 +22,7 @@ alwaysmem status
 
 Bir not, bulunduğunuz Git deposuna aittir; `--global` ile kaydedilenler her projede görünür.
 
-Arama anahtar kelimeyle çalışır (BM25) ve Türkçe ekleri tanır: `kitap`, `kitabı` ve `KİTAPLARIM` birbirini bulur. Anlamca yakın ama kelimesi farklı notları bulmaz; bunun için etiket ekleyin.
+Arama anahtar kelimeyle çalışır (BM25) ve Türkçe ekleri tanır: `kitap` araması `kitabı` ve `KİTAPLARIM` geçen notları da bulur. En çok sonucu kelimenin yalın hali verir. Anlamca yakın ama kelimesi farklı notları bulmaz; bunun için etiket ekleyin.
 
 ## Dışarıdan gelen bilgi
 

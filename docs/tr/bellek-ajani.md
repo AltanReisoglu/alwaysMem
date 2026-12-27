@@ -1,6 +1,6 @@
 # Bellek ajanı
 
-[← README](../README.md)
+[← README](../../README.tr.md) · [English](../memory-agent.md)
 
 [Uyarılar](isler-ve-kurallar.md#takılınca) sayar ve karşılaştırır, okuduğunu anlamaz. Bellek ajanı ise asıl ajanın izini bir modelle okur: yazılmayan kararı, kuralı ve görevin nerede kaldığını not eder, unutulmak üzere olan bir şeyi hatırlatır. Asıl ajan onu beklemez. **Kapalı gelir**, çünkü para harcar ve ajanınızın adımlarını bir modele gönderir:
 
