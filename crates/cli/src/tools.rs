@@ -299,8 +299,28 @@ pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result
         share,
         ..NewNote::default()
     };
-    let person = context.person.as_deref().filter(|_| !share);
-    added(store.add(&context, Author::Agent, note)?, person)
+    let kind = note.kind;
+    let new = store.add(&context, Author::Agent, note)?;
+    let saved = store.note(new.id())?;
+    let person = context.person.as_deref();
+    let mut reply = added(new, person.filter(|_| saved.belongs_to.is_some()))?;
+    if saved.outside {
+        reply.data["outside"] = true.into();
+        reply.text.push_str(
+            ". It is marked as coming from outside: the user hasn't said it, but a web page, a mail or somebody \
+             else's tool",
+        );
+        if share && person.is_some() {
+            reply.text.push_str(". So not everybody gets to hear it");
+        }
+        if kind != NoteKind::Fact {
+            reply
+                .text
+                .push_str(&format!(". It can't be a {} either", kind.name()));
+        }
+        reply.text.push_str(". The user can say so, or confirm it");
+    }
+    Ok(reply)
 }
 
 /// `person` is the only one who gets to hear it.

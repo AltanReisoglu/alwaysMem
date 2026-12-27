@@ -12,21 +12,22 @@ use crate::{Result, project_at, watch};
 const ROOM_OF_A_SUBAGENT: usize = 3_000;
 
 /// Tools that do nothing outside of the project. Those that aren't here may do a job that must not happen twice.
+/// Other agents have hooks of the same form, with tools such as `web_fetch`.
 const HARMLESS: &[&str] = &[
-    "Agent",
-    "Edit",
-    "Glob",
-    "Grep",
-    "LS",
-    "MultiEdit",
-    "NotebookEdit",
-    "Read",
-    "Task",
-    "TodoWrite",
-    "ToolSearch",
-    "WebFetch",
-    "WebSearch",
-    "Write",
+    "agent",
+    "edit",
+    "glob",
+    "grep",
+    "ls",
+    "multiedit",
+    "notebookedit",
+    "read",
+    "task",
+    "todowrite",
+    "toolsearch",
+    "webfetch",
+    "websearch",
+    "write",
 ];
 
 #[derive(Deserialize)]
@@ -156,9 +157,11 @@ fn try_answer(
 
 /// What a tool of Claude Code does, before it runs or once it is over.
 pub fn tool_step(tool: &str, input: &Value, is_over: bool) -> Input {
+    let name = tool.to_lowercase().replace('_', "");
+    let name = name.as_str();
     let mut step = Input {
         // What a subagent did in the end can be anything.
-        harmless: HARMLESS.contains(&tool) && !(is_over && matches!(tool, "Agent" | "Task")),
+        harmless: HARMLESS.contains(&name) && !(is_over && matches!(name, "agent" | "task")),
         tool: Some(tool.to_owned()),
         input: input.clone(),
         ..Input::default()
@@ -167,10 +170,32 @@ pub fn tool_step(tool: &str, input: &Value, is_over: bool) -> Input {
         .iter()
         .find_map(|field| input[field].as_str())
         .map(str::to_owned);
-    match tool {
-        "Read" => step.reads.extend(path),
-        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => step.writes.extend(path),
+    match name {
+        "read" => step.reads.extend(path),
+        "write" | "edit" | "multiedit" | "notebookedit" => step.writes.extend(path),
         _ => {}
     }
     step
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn knows_a_tool_in_any_spelling() {
+        let input = json!({"file_path": "/proje/a.rs"});
+        for (tool, reads, writes) in [
+            ("Read", 1, 0),
+            ("read", 1, 0),
+            ("MultiEdit", 0, 1),
+            ("multi_edit", 0, 1),
+            ("web_fetch", 0, 0),
+        ] {
+            let step = tool_step(tool, &input, false);
+            assert!(step.harmless, "{tool}");
+            assert_eq!((step.reads.len(), step.writes.len()), (reads, writes));
+        }
+        assert!(!tool_step("bash", &json!({"command": "ls"}), false).harmless);
+    }
 }

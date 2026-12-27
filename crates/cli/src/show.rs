@@ -36,6 +36,9 @@ pub fn notes(notes: &[Note]) -> String {
             let sources: Vec<String> = note.sources.iter().map(|id| id.to_string()).collect();
             text.push_str(&format!("\nsource: {}", sources.join(", ")));
         }
+        if note.outside {
+            text.push_str("\nfrom outside: the user hasn't confirmed it");
+        }
         for problem in &note.reports {
             text.push_str(&format!("\nreported as wrong: {problem}"));
         }

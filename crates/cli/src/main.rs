@@ -91,6 +91,8 @@ enum Command {
     },
     /// Correct a note. The old text stays behind the new one
     Update { id: Ref, text: String },
+    /// Say that a note is true although it came from outside, such as from a web page or a mail
+    Confirm { id: Ref },
     /// Hide a note. Its text stays on disk until `erase`
     Forget { id: Ref },
     /// Search the raw record of what agents did
@@ -375,6 +377,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             };
             let new = store.update(id, Author::User, note)?.id();
             println!("{new} takes the place of {id}");
+        }
+        Command::Confirm { id } => {
+            let new = store.confirm(id)?;
+            println!("{new} takes the place of {id}, as something that you say");
         }
         Command::Forget { id } => {
             store.forget(id, Author::User)?;

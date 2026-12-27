@@ -14,8 +14,9 @@ use crate::error::Result;
 use crate::event::{Author, Body, Context, Kind, Ref};
 use crate::grounds::Grounds;
 use crate::life;
-use crate::notes::{self, Added, NewNote, NoteKind, Proposal, Scope};
+use crate::notes::{self, Added, NewNote, Note, NoteKind, Proposal, Scope};
 use crate::ontology::LinkKind;
+use crate::origin::{Origin, Voices};
 use crate::people;
 use crate::search::{one_line, wanted};
 use crate::speak::{Material, note_line, source};
@@ -445,6 +446,7 @@ struct Seen {
     texts: BTreeMap<Ref, (String, u64)>,
     /// Where the agent works. Files are often named without it.
     project: Option<String>,
+    voices: Voices,
 }
 
 impl Seen {
@@ -472,13 +474,18 @@ impl Seen {
             texts.insert(step.id, (parts.join("\n"), step.at));
         }
         let writer = store.write()?;
+        let mut notes: Vec<Note> = Vec::new();
         for what in read.iter().filter(|what| !matches!(what, Ref::Event(_))) {
             if let Some((text, at)) = source(&writer, *what)? {
                 texts.insert(*what, (format!("{what} {} {text}", local(at)), at));
             }
+            if matches!(what, Ref::Note(_)) {
+                notes.extend(notes::current(writer.db(), *what).ok());
+            }
         }
         Ok(Seen {
             read,
+            voices: Voices::new(&notes, &steps),
             first: steps
                 .iter()
                 .map(|step| step.id)
@@ -566,7 +573,7 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
             Err(_) => Err("it isn't what was asked for".to_owned()),
         };
         match checked {
-            Ok(note) => match store.add(context, Author::Watcher, note) {
+            Ok((note, origin)) => match store.add_from(context, Author::Watcher, note, origin) {
                 Ok(Added::New { id, .. }) => wrote.push(id),
                 Ok(Added::Existing(_)) => {}
                 Err(error) if error.is_refusal() => {
@@ -611,7 +618,7 @@ fn check_note(
     context: &Context,
     note: Written,
     seen: &Seen,
-) -> Result<std::result::Result<NewNote, String>> {
+) -> Result<std::result::Result<(NewNote, Origin), String>> {
     let text = one_line(&note.text);
     if text.is_empty() {
         return Ok(Err("it is empty".to_owned()));
@@ -646,13 +653,27 @@ fn check_note(
     if repeats(&json!([text, reason, condition]), &hidden) {
         return Ok(Err("it repeats what was forgotten".to_owned()));
     }
-    if let Some(same) = same_note(writer, context, &text)? {
-        return Ok(Err(format!("{same} says the same")));
-    }
-    let is_from_user = sources
-        .iter()
-        .any(|source| seen.steps[source].kind == Kind::Message);
+    let said: Vec<&str> = [Some(&text), reason.as_ref(), condition.as_ref()]
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let origin = seen.voices.origin(&said.join(". "), &sources);
     let mut proposes = Vec::new();
+    if let Some(same) = same_note(writer, context, &text)? {
+        if !same.outside || origin != Origin::User {
+            return Ok(Err(format!("{} says the same", same.id)));
+        }
+        // Now it is the word of the user.
+        proposes.push(Proposal {
+            link: LinkKind::Supersedes,
+            to: same.id.to_string(),
+        });
+    }
+    let is_from_user = sources.iter().any(|source| {
+        let step = &seen.steps[source];
+        step.kind == Kind::Message && !step.is_outside()
+    });
     for each in note.links {
         let to = each.to.trim_matches(['[', ']', '`', ' ']).to_owned();
         let holds = match (each.link, to.parse::<Ref>()) {
@@ -677,13 +698,16 @@ fn check_note(
                 Ok(what) => what.to_string(),
                 Err(_) => crate::trace::file(context.project.as_deref(), &to),
             };
-            proposes.push(Proposal {
+            let new = Proposal {
                 link: each.link,
                 to,
-            });
+            };
+            if !proposes.contains(&new) {
+                proposes.push(new);
+            }
         }
     }
-    Ok(Ok(NewNote {
+    let note = NewNote {
         text,
         kind: match note.kind {
             // What a web page says has to hold is no rule of the user.
@@ -695,7 +719,8 @@ fn check_note(
         sources,
         proposes,
         ..NewNote::default()
-    }))
+    };
+    Ok(Ok((note, origin)))
 }
 
 /// Whether a step has read or written it.
@@ -721,13 +746,10 @@ fn is_same(one: &str, other: &str) -> bool {
     shared as f64 >= SAME * all as f64 && numbers(&one) == numbers(&other)
 }
 
-fn same_note(writer: &Writer, context: &Context, text: &str) -> Result<Option<Ref>> {
+fn same_note(writer: &Writer, context: &Context, text: &str) -> Result<Option<Note>> {
     let scope = Scope::Project(context.project.as_deref());
     let notes = notes::search_notes(writer.db(), text, scope, 5)?;
-    Ok(notes
-        .iter()
-        .find(|note| is_same(&note.text, text))
-        .map(|note| note.id))
+    Ok(notes.into_iter().find(|note| is_same(&note.text, text)))
 }
 
 /// Leaves out of a change what doesn't hold, and what is there already. `None` if nothing is left.

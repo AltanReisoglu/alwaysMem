@@ -188,6 +188,9 @@ fn write_note(text: &mut String, note: &Note) {
         Author::Code => "alwaysMem",
     };
     let _ = write!(text, "\n- Yazan: {by}\n");
+    if note.outside {
+        text.push_str("- **Dışarıdan, doğrulanmadı:** bunu bir web sayfası, e-posta veya başka bir araç söylüyor\n");
+    }
     match (&note.reason, note.kind) {
         (Some(reason), _) => {
             let _ = writeln!(text, "- Neden: {reason}");

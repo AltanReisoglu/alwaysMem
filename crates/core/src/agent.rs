@@ -51,6 +51,10 @@ pub struct Input {
     /// The step does nothing outside of the project, whatever it names, so it can't be a job. Reading or editing a
     /// file is like that.
     pub harmless: bool,
+    /// Whether somebody else wrote what came out of the step, or this message, such as a web page or a mail. What only
+    /// they say isn't taken for the word of the user. If you don't say, the name of the tool decides, and an unknown one
+    /// counts as outside.
+    pub outside: Option<bool>,
     pub input: Value,
     pub output: Value,
     /// Whether the step went well.
@@ -115,6 +119,7 @@ impl Store {
             task: input.task,
             source: input.source,
             harmless: input.harmless,
+            outside: input.outside,
             is_foreign: false,
             is_guess: false,
         };

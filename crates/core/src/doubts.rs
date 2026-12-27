@@ -19,6 +19,9 @@ const TOLERANCE: u64 = 2_000;
 
 pub(crate) fn doubts(note: &Note) -> String {
     let mut text = String::new();
+    if note.outside {
+        text.push_str(" (from outside, the user hasn't confirmed it)");
+    }
     if let Some(problem) = note.reports.last() {
         text.push_str(&format!(" (reported as wrong: {})", cut(problem, 150)));
     }

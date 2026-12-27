@@ -15,7 +15,7 @@ use crate::speak::PREFERENCES;
 use crate::store::{Store, floor};
 use crate::view::{self, link};
 use crate::{Scope, clock};
-use crate::{notes, obligations, people};
+use crate::{notes, obligations, origin, people};
 
 /// More text than this of one step isn't searched.
 const MOST_SEARCHED: usize = 64 * 1024;
@@ -51,6 +51,10 @@ pub struct Step {
     /// It does nothing outside of the project, and if it writes nothing, nothing at all.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub harmless: bool,
+    /// Whether somebody else wrote what came out of it, such as a web page or a mail. If nobody says, the name of the tool
+    /// decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<bool>,
     /// The job is one of somebody else, so its key isn't told again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_foreign: bool,
@@ -80,6 +84,11 @@ pub struct Recorded {
 }
 
 impl Recorded {
+    /// Whether somebody else wrote what came out of it.
+    pub(crate) fn is_outside(&self) -> bool {
+        origin::is_outside(self.kind, &self.step)
+    }
+
     /// One line of at most about `room` characters.
     pub fn line(&self, room: usize) -> String {
         let step = &self.step;
@@ -93,7 +102,12 @@ impl Recorded {
         if self.kind == Kind::After {
             let output = brief(&step.output, room / 2);
             if !output.is_empty() {
-                parts.push(format!("→ {output}"));
+                let from = if self.is_outside() {
+                    "(from outside) "
+                } else {
+                    ""
+                };
+                parts.push(format!("→ {from}{output}"));
             }
         }
         let how = match (self.kind, self.ok) {

@@ -74,7 +74,7 @@ pub(crate) fn wanted(query: &str) -> BTreeSet<String> {
 }
 
 /// How likely two folded words are forms of the same one, from 0 to 1.
-fn affinity(a: &str, b: &str) -> f64 {
+pub(crate) fn affinity(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
     }
