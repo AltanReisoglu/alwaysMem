@@ -8,10 +8,10 @@ use std::hash::{BuildHasher, Hasher, RandomState};
 use rusqlite::Connection;
 
 use crate::clock::local;
+use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Context, Draft, Ref};
 use crate::notes::{self, Note, Scope};
-use crate::packet::doubts;
 use crate::reflex::{self, Finding, Hint, Rule};
 use crate::store::{Store, Writer};
 use crate::tasks;
@@ -65,7 +65,7 @@ impl Store {
         self.hints = hints;
     }
 
-    /// Notes that match, without those that this run has in its context already.
+    /// Notes that match, without those that this run has in its context already. Only the first ones will be told.
     pub(crate) fn unseen(&mut self, context: &Context, query: &str) -> Result<Vec<Note>> {
         let run = context.run();
         self.read(|db| {
@@ -77,6 +77,8 @@ impl Store {
                     kept.push(note);
                 }
             }
+            let told = kept.len().min(MOST_NOTES);
+            mark(db, &mut kept[..told])?;
             Ok(kept)
         })
     }

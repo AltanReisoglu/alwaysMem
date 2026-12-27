@@ -10,10 +10,9 @@ use serde_json::json;
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::ontology::LinkKind;
-use crate::rules;
 use crate::search::{self, Posting, Postings, fold, words};
 use crate::store::{Store, Writer};
-use crate::view;
+use crate::{doubts, rules, view};
 
 /// A note is a fact or a decision, and not a document.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -96,6 +95,9 @@ pub struct Note {
     /// What agents said is wrong with it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reports: Vec<String>,
+    /// How a file that it rests on has changed since. This is found out each time that the note is told.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look_again: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
 }
@@ -198,14 +200,16 @@ impl Store {
         Ok(Added::New { id, redacted })
     }
 
-    /// Writes a new note that takes the place of `old`. What `note` leaves empty stays as it was.
+    /// Writes a new note that takes the place of `old`. What `note` leaves empty stays as it was, except for the
+    /// sources: they show what the new text says. The same text with new ones says that it still holds.
     pub fn update(&mut self, old: Ref, by: Author, note: NewNote) -> Result<Added> {
         let mut writer = self.write()?;
         let before = current(writer.db(), old)?;
         if note.text.trim().is_empty() {
             return Err(Error::Empty);
         }
-        if note.text.trim() == before.text {
+        let is_known = |source| before.sources.contains(source);
+        if note.text.trim() == before.text && note.sources.iter().all(is_known) {
             return Ok(Added::Existing(old));
         }
         let context = Context {
@@ -260,16 +264,16 @@ impl Store {
 
     /// The best matches first, and the newer one first if two match as well.
     pub fn search(&mut self, query: &str, scope: Scope, limit: usize) -> Result<Vec<Note>> {
-        self.read(|db| search_notes(db, query, scope, limit))
+        self.read(|db| marked(db, search_notes(db, query, scope, limit)?))
     }
 
     /// The latest changes first.
     pub fn recent(&mut self, scope: Scope, limit: usize) -> Result<Vec<Note>> {
-        self.read(|db| latest(db, scope, limit))
+        self.read(|db| marked(db, latest(db, scope, limit)?))
     }
 
     pub fn note(&mut self, what: Ref) -> Result<Note> {
-        self.read(|db| current(db, what))
+        self.read(|db| Ok(marked(db, vec![current(db, what)?])?.remove(0)))
     }
 
     /// Notes whose sources were all erased. The agent no longer gets them.
@@ -281,6 +285,11 @@ impl Store {
             rows.map(|row| read_note(&row?)).collect()
         })
     }
+}
+
+fn marked(db: &Connection, mut notes: Vec<Note>) -> Result<Vec<Note>> {
+    doubts::mark(db, &mut notes)?;
+    Ok(notes)
 }
 
 pub(crate) fn save(
@@ -445,6 +454,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 updated_at: new.updated_at.unwrap_or(event.at),
                 replaces,
                 reports: Vec::new(),
+                look_again: None,
                 private: event.private,
             };
             let erased = view::erased(db)?;

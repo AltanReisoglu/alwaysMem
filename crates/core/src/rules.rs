@@ -10,10 +10,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::command;
 use crate::compile::Told;
+use crate::doubts::{doubts, mark};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Ref};
 use crate::notes::{self, Note};
-use crate::packet::doubts;
 use crate::preferences::hash;
 use crate::redact;
 use crate::reflex::{Hint, Rule};
@@ -167,13 +167,10 @@ impl Writer<'_> {
             .filter(|rule| rule.problem.is_none() && fits(step, &rule.when))
             .map(from_preference)
             .collect();
-        let notes = notes::with_steps(self.db(), context.project.as_deref())?;
-        rules.extend(
-            notes
-                .iter()
-                .filter(|note| note.when.as_deref().is_some_and(|when| fits(step, when)))
-                .map(from_note),
-        );
+        let mut notes = notes::with_steps(self.db(), context.project.as_deref())?;
+        notes.retain(|note| note.when.as_deref().is_some_and(|when| fits(step, when)));
+        mark(self.db(), &mut notes)?;
+        rules.extend(notes.iter().map(from_note));
         let mut due = Vec::new();
         for mut rule in rules {
             rule.key = format!("{}:{}", Rule::Constraint.name(), rule.key);

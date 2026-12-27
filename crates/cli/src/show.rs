@@ -32,6 +32,9 @@ pub fn notes(notes: &[Note]) -> String {
         for problem in &note.reports {
             text.push_str(&format!("\nreported as wrong: {problem}"));
         }
+        if let Some(change) = &note.look_again {
+            text.push_str(&format!("\nlook again: {change}"));
+        }
         text
     };
     notes.iter().map(show_one).collect::<Vec<_>>().join("\n\n")

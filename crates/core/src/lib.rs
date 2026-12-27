@@ -7,6 +7,7 @@ pub mod clock;
 mod command;
 mod compile;
 mod content;
+mod doubts;
 mod erase;
 mod error;
 mod event;

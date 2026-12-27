@@ -4,6 +4,7 @@
 
 use crate::clock::{day, local};
 use crate::compile::Told;
+use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Context, Ref};
 use crate::notes::{self, Note, NoteKind, Scope};
@@ -103,13 +104,15 @@ impl Store {
             let steps: Vec<u64> = statement
                 .query_map(rusqlite::params![project, after, MOST_STEPS], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
+            let mut notes = notes::latest(db, scope, MOST_NOTES)?;
+            mark(db, &mut notes)?;
             Ok((
                 obligations::due(db, scope, now)?,
                 obligations::all(db, scope, true)?,
                 tasks,
                 trace::unfinished(db, project)?,
                 steps,
-                notes::latest(db, scope, MOST_NOTES)?,
+                notes,
             ))
         })?;
 
@@ -141,8 +144,13 @@ impl Store {
         let lines = constraints.iter().map(|note| Line {
             what: Some(note.id),
             text: match &note.when {
-                Some(when) => format!("- {} {} (goes with `{when}`)", note.id, note.text),
-                None => format!("- {} {}", note.id, note.text),
+                Some(when) => format!(
+                    "- {} {} (goes with `{when}`){}",
+                    note.id,
+                    note.text,
+                    doubts(note)
+                ),
+                None => format!("- {} {}{}", note.id, note.text, doubts(note)),
             },
         });
         builder.section(
@@ -231,13 +239,6 @@ impl Store {
             held: builder.held,
             due,
         })
-    }
-}
-
-pub(crate) fn doubts(note: &Note) -> String {
-    match note.reports.last() {
-        Some(problem) => format!(" (reported as wrong: {})", cut(problem, 150)),
-        None => String::new(),
     }
 }
 
