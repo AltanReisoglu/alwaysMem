@@ -1,212 +1,219 @@
 <p align="center">
-  <img src="docs/images/banner.png" width="100%" alt="Tek bir ipten örülmüş alwaysMem yazısı. İpten, üzerinde düğümler olan renkli ipler sarkıyor.">
+  <img src="docs/images/banner.png" width="100%" alt="The name alwaysMem, tied from a single cord. Colourful cords with knots in them hang from it.">
 </p>
 
 <h1 align="center">alwaysMem</h1>
 
 <p align="center">
-  <b>Hiç kapanmayan yapay zekâ ajanları için kalıcı bellek.</b><br>
-  Ajanınız çökse de nerede kaldığını, kime ne söz verdiğini ve hangi işi zaten yaptığını bilir.
+  <b>Permanent memory for AI agents that never shut down.</b><br>
+  Even after a crash, your agent knows where it was, what it promised, and which jobs are done.
 </p>
 
 <p align="center">
-  <a href="https://rustup.rs"><img alt="Rust 1.89 veya üstü" src="docs/images/rust.svg"></a>
-  <img alt="Linux'ta denendi" src="docs/images/platform.svg">
-  <a href="#durum"><img alt="Geliştirme aşamasında" src="docs/images/durum.svg"></a>
+  <a href="https://rustup.rs"><img alt="Rust 1.89 or later" src="docs/images/rust.svg"></a>
+  <img alt="Tried on Linux" src="docs/images/platform.svg">
+  <a href="LICENSE"><img alt="MIT license" src="docs/images/license.svg"></a>
+  <a href="#status"><img alt="In development" src="docs/images/status.svg"></a>
 </p>
 
+<p align="center">English · <a href="README.tr.md">Türkçe</a></p>
+
 <p align="center">
-  <a href="#hızlı-başlangıç">Hızlı başlangıç</a> ·
-  <a href="#neler-yapar">Neler yapar</a> ·
-  <a href="#nasıl-çalışır">Nasıl çalışır</a> ·
-  <a href="#ne-kadar-yarıyor">Ölçümler</a> ·
-  <a href="#belgeler">Belgeler</a>
+  <a href="#quick-start">Quick start</a> ·
+  <a href="#what-it-does">What it does</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="#does-it-help">Results</a> ·
+  <a href="#documentation">Documentation</a>
 </p>
 
 ---
 
-**Her ajana takılır:** Claude Code'a, Hermes'e, MCP bilen ajanlara ve kendi yazdığınız 50 satırlık ajana. Bir JSON girer, bir JSON çıkar.
+**It plugs into any agent:** Claude Code, Hermes, agents that speak MCP, and the 50-line agent you wrote yourself. JSON goes in, JSON comes out.
 
-Rust ile yazılmış tek bir programdır ve bilgisayarınızda çalışır. Hesap istemez. Siz [bellek ajanını](docs/bellek-ajani.md) açmadıkça internete bağlanmaz ve model çağırmaz.
+It is a single program, written in Rust, that runs on your computer and needs no account. Unless you turn on the [memory agent](docs/memory-agent.md), it never goes online and never calls a model.
 
-## Ajan işin ortasında çökerse
+## When an agent dies in the middle of a job
 
-Ajan aylık raporu gönderirken öldü. Yeniden açıldığında eline geçen metin, kısaltılmış haliyle:
+The agent died while it was sending the monthly report. This is what it gets when it starts again, shortened:
 
 ```text
 ## What you owe
-- UNKNOWN: ./rapor-gonder.sh. It began and has no known result (2026-12-27 21:33,
-  key `rapor/2026-12`). Find out whether it happened, and then finish the key as done
+- UNKNOWN: ./send-report.sh. It began and has no known result (2026-12-27 21:43,
+  key `report/2026-12`). Find out whether it happened, and then finish the key as done
   or not_done. Don't just repeat it.
-- y-1 promise: ödeme sayfası bitince Ayşe'ye haber ver (for Ayşe), due 2026-12-28T06:00:00Z
+- y-1 promise: tell Alice when the payment page is done (for Alice), due 2026-12-28T06:00:00Z
 
 ## Where the work stands
-g-1 Goal: Ödeme sayfasını yenile
-Next: iade testini düzelt
-Tried and failed: testi 5432 portunda çalıştırmak, because o portta veritabanı yok
+g-1 Goal: Redo the payment page
+Next: fix the refund test
+Tried and failed: running the test on port 5432, because there is no database on that port
 ```
 
-Raporu yine de körlemesine göndermeye kalkarsa durdurulur, gönderilmiş rapor da ikinci kez gitmez:
+If it tries to send the report again anyway, it is stopped. And a report that went out doesn't go out twice:
 
 ```console
-$ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
-alwaysmem: "rapor/2026-12" began at 2026-12-27 21:33 and nobody knows what came of it. …
+$ alwaysmem once report/2026-12 -- ./send-report.sh
+alwaysmem: "report/2026-12" began at 2026-12-27 21:43 and nobody knows what came of it. …
 
-$ alwaysmem job rapor/2026-12 not-done      # baktık, gitmemiş
-"rapor/2026-12" is not_done
+$ alwaysmem job report/2026-12 not-done      # we looked, and it never went out
+"report/2026-12" is not_done
 
-$ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
-Rapor gönderildi
+$ alwaysmem once report/2026-12 -- ./send-report.sh
+Report sent
 
-$ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
-alwaysmem: "rapor/2026-12" was done already, at 2026-12-27 21:33
+$ alwaysmem once report/2026-12 -- ./send-report.sh
+alwaysmem: "report/2026-12" was done already, at 2026-12-27 21:43
 ```
 
-## Neler yapar
+## What it does
 
-**Ajan hep açık kalabilsin diye**
-- [Aynı işi iki kez yaptırmaz](docs/isler-ve-kurallar.md#bir-iş-iki-kez-yapılmasın): e-posta, ödeme veya PR gibi işler başlamadan önce diske yazılır.
-- [Sözleri ve takvimli işleri tutar](docs/isler-ve-kurallar.md#vakti-gelen-işler): vakti gelen bir şey var mı, model çalıştırmadan söyler.
-- [Kişileri ayrı tutar](docs/kisiler.md): bir kişinin söylediğini başkasına anlatmaz.
+**So that an agent can stay on for good**
+- [No job is done twice](docs/jobs-and-rules.md#no-job-is-done-twice): mails, payments and pull requests are on disk before they begin.
+- [Promises and schedules are kept](docs/jobs-and-rules.md#what-is-due): it says whether something is due, without running a model.
+- [People are kept apart](docs/people.md): what one person says isn't told to another.
 
-**Uzun işte yolunu kaybetmesin diye**
-- **Görev durumu:** hedef, sıradaki adım ve işe yaramayan yollar, bağlam özetlense de kalır.
-- [Takılınca uyarır](docs/isler-ve-kurallar.md#takılınca): aynı hatada dönüp duran ajana bunu söyler.
-- [Kurallarınızı tam zamanında hatırlatır](docs/isler-ve-kurallar.md#kurallarınız): "önce testleri çalıştır" kuralını `git push` anında söyler.
-- [Neden böyle yapıldığını bilir](docs/notlar.md#neden-böyle): her karar gerekçesine ve kaynağına bağlıdır.
+**So that it doesn't lose its way in long work**
+- **Where the task stands:** the goal, the next step and what didn't work are still there after a compaction.
+- [It speaks up when the agent is stuck](docs/jobs-and-rules.md#when-the-agent-is-stuck), such as when it runs into the same error again and again.
+- [It repeats your rules at the right moment](docs/jobs-and-rules.md#your-rules): "run the tests first" comes up right at `git push`.
+- [It knows why things are the way they are](docs/notes.md#why-is-it-like-this): every decision is linked to its reason and its source.
 
-**İzini takip eden ikinci bir ajanla**
-- [Bellek ajanı](docs/bellek-ajani.md) asıl ajanın adımlarını okur, onun yazmayı unuttuğunu not eder ve unutmak üzere olduğunu hatırlatır. Kapalı gelir, günlük harcama sınırını siz koyarsınız.
-- [Dışarıdan geleni işaretler](docs/notlar.md#dışarıdan-gelen-bilgi): yalnızca bir web sayfasının veya e-postanın söylediği şey, kural yerine geçemez.
+**With a second agent that follows its trail**
+- The [memory agent](docs/memory-agent.md) reads the steps of the main agent, notes what it forgot to write down, and brings up what it is about to forget. It is off by default, and you set how much it may spend a day.
+- [It marks what comes from outside](docs/notes.md#what-comes-from-outside): something that only a web page or a mail says can't become a rule.
 
-**Sırada: kendini geliştirme (RSI)**
-- Ajan hatalarından ders çıkaracak, ama bir ders ancak işe yaradığı sınanınca kullanılacak. Tasarımı [mimaride](mimari.md#rsi-kendini-geliştirme), kodu henüz yok.
+**Next: self-improvement (RSI)**
+- The agent will draw lessons from its mistakes, but a lesson will only be used once tests show that it helps. The design is [in the architecture](mimari.md#rsi-kendini-geliştirme) (in Turkish). There is no code for it yet.
 
-## Hızlı başlangıç
+## Quick start
 
-**1. Kurun.** [Rust](https://rustup.rs) 1.89 veya üstü ve bir C derleyicisi gerekir.
+**1. Install it.** You need [Rust](https://rustup.rs) 1.89 or later and a C compiler.
 
 ```sh
 cargo install --locked --git https://github.com/AltanReisoglu/alwaysMem alwaysmem
 ```
 
-**2. Deneyin.**
+**2. Try it.**
 
 ```console
-$ alwaysmem add "Test veritabanı 5433 portunda"
+$ alwaysmem add "The test database is on port 5433"
 saved as n-1
 
-$ echo '{"text": "veritabanının portu neydi?"}' | alwaysmem agent message
-{"allow":true,"context":"Notes from memory … [n-1] 2026-12-27 Test veritabanı 5433 portunda", …}
+$ echo '{"text": "which port was the database on?"}' | alwaysmem agent message
+{"allow":true,"context":"Notes from memory … [n-1] 2026-12-27 The test database is on port 5433", …}
 ```
 
-**3. Ajanınıza takın.**
+**3. Connect your agent.**
 
-| Ajanınız | Nasıl |
+| Your agent | How |
 |---|---|
-| Claude Code | `claude mcp add --scope user alwaysmem -- ~/.cargo/bin/alwaysmem serve` ve [hook'lar](docs/baglama.md#claude-code) |
-| Python ile yazdığınız | [alwaysmem.py](examples/python/alwaysmem.py) dosyasını yanına kopyalayın |
-| Başka bir dilde veya kapsayıcıda | [HTTP](docs/baglama.md#http) ya da `alwaysmem agent` |
-| Hermes | [Hazır eklenti](docs/baglama.md#hermes) |
-| MCP bilen başka bir ajan | `alwaysmem serve` komutunu [stdio sunucusu](docs/baglama.md#mcp-bilen-diğer-ajanlar) olarak ekleyin |
+| Claude Code | `claude mcp add --scope user alwaysmem -- ~/.cargo/bin/alwaysmem serve` and the [hooks](docs/connecting.md#claude-code) |
+| One you wrote in Python | Copy [alwaysmem.py](examples/python/alwaysmem.py) next to it |
+| In another language, or in a container | [HTTP](docs/connecting.md#http) or `alwaysmem agent` |
+| Hermes | [A ready-made plugin](docs/connecting.md#hermes) |
+| Any other that speaks MCP | Add `alwaysmem serve` as a [stdio server](docs/connecting.md#other-agents-that-speak-mcp) |
 
-Python'da hepsi bu kadar:
+In Python, this is all of it:
 
 ```python
 from alwaysmem import Memory
 
 memory = Memory(project="my-bot")
-context = memory.wake()                       # sistem istemine ekleyin
-context = memory.message("Raporu gönder")     # kullanıcının mesajına ekleyin
+context = memory.wake()                       # add this to the system prompt
+context = memory.message("Send the report")   # and this to the user's message
 
-step = memory.before("send_mail", {"to": "ali"}, key="rapor/2026-12")
-if step.allow:                                # rapor daha önce gittiyse False
-    send_mail("ali")                          # sizin aracınız
-    memory.after("send_mail", {"to": "ali"}, output="sent", ok=True, key="rapor/2026-12")
+step = memory.before("send_mail", {"to": "alice"}, key="report/2026-12")
+if step.allow:                                # False if the report went out before
+    send_mail("alice")                        # your own tool
+    memory.after("send_mail", {"to": "alice"}, output="sent", ok=True, key="report/2026-12")
 
-memory.end("Gönderdim")
+memory.end("Sent")
 ```
 
-Terminal kullanan eksiksiz bir örnek: [agent.py](examples/python/agent.py).
+A whole agent with a shell: [agent.py](examples/python/agent.py).
 
-## Nasıl çalışır
+## How it works
 
-Her ajanın hayatında aynı beş an vardır: `wake`, `message`, `before`, `after` ve `end`. Ajan bu anları haber verir, alwaysMem de gerekiyorsa kısa bir metin döndürür.
+Every agent's life has the same five moments: `wake`, `message`, `before`, `after` and `end`. The agent reports them, and alwaysMem answers with a short text when there is something to say.
 
 ```mermaid
 flowchart LR
-    ajan["Ajanınız"] -->|"beş an"| kayit[("Olay kaydı<br/>yalnızca eklenir")]
-    kayit --> bellek["Notlar, görevler,<br/>sözler, bağlar"]
-    kayit --> refleks["Uyarılar<br/>sayar, karşılaştırır"]
-    kayit -.->|"siz açarsanız"| izleyen["Bellek ajanı<br/>izi bir modelle okur"]
-    izleyen -.->|"not yazar"| bellek
-    bellek --> secici["Şu an ne<br/>söylenmeli?"]
-    refleks --> secici
-    izleyen -.-> secici
-    secici -->|"kısa bir metin"| ajan
+    agent["Your agent"] -->|"five moments"| log[("Event log<br/>append-only")]
+    log --> memory["Notes, tasks,<br/>promises, links"]
+    log --> hints["Hints<br/>count and compare"]
+    log -.->|"if you turn it on"| watcher["Memory agent<br/>reads the trail with a model"]
+    watcher -.->|"writes notes"| memory
+    memory --> choice["What should be<br/>said right now?"]
+    hints --> choice
+    watcher -.-> choice
+    choice -->|"a short text"| agent
 ```
 
-- **Asıl olan kayıttır.** Arama ve bağlar ondan üretilir. Görünüm bozulur veya silinirse kayıttan yeniden kurulur.
-- **Her notun kaynağı bellidir:** hangi adımdan çıktığı ve kimin yazdığı.
-- **Silmek gerçekten siler.** `alwaysmem erase` bir metni kayıttan ve bütün kopyalarından yok eder.
+- **The log is what counts.** Search and links are made from it. If that view breaks or is deleted, it is built again from the log.
+- **Every note has a source:** the step it came from, and who wrote it.
+- **Deleting really deletes.** `alwaysmem erase` destroys a text in the log and in all its copies.
 
-Ayrıntısı ve kararların nedenleri [mimari.md](mimari.md) dosyasında.
+The details, and the reasons for the decisions, are in [mimari.md](mimari.md) (in Turkish).
 
-## Ne kadar yarıyor
+## Does it help
 
-Claude Code'a (Haiku) iki oturuma yayılan 8 görev verdik. İlk oturumda söylenen veya öğrenilen bir şey ikincisinde gerekiyordu.
+We gave Claude Code (Haiku) 8 tasks that each stretched over two sessions. The second session needed something that was said or learned in the first.
 
-| | Çözülen | Adım | Para |
+| | Solved | Steps | Cost |
 |---|---|---|---|
-| Belleksiz | 2 / 8 | 23 | 0,013 $ |
-| Belleksiz, kalınca iki kez daha deneyen | 3 / 8 | 65 | 0,033 $ |
-| Ham kaydı kendisi arayan | 4 / 8 | 26 | 0,016 $ |
-| **alwaysMem, modelsiz** | **6 / 8** | 21 | 0,014 $ |
-| **alwaysMem, bellek ajanıyla** | **7 / 8** | 19 | 0,020 $ |
+| No memory | 2 / 8 | 23 | $0.013 |
+| No memory, two more tries after a failure | 3 / 8 | 65 | $0.033 |
+| Searching the raw record by itself | 4 / 8 | 26 | $0.016 |
+| **alwaysMem, without a model** | **6 / 8** | 21 | $0.014 |
+| **alwaysMem, with the memory agent** | **7 / 8** | 19 | $0.020 |
 
-**Bu sayılar küçük.** Görevleri biz yazdık, bellek gerektirsin diye seçtik ve her birini bir kez çalıştırdık.
+**These numbers are small.** We wrote the tasks ourselves, picked them because they need memory, and ran each one once.
 
-**Henüz geçemediğimiz bir rakip var:** iki ortaklı bir dükkânın yardımcısını canlandıran provalarda, kendi not dosyasını tutan ajan son provada 7 denetimin 7'sinden, alwaysMem'li ajan 4'ünden geçti. Kaybın çoğu kişileri ayrı tutmaktan geliyor. Bütün sonuçlar, kötüleri de içinde, [mimaride](mimari.md#2-aşamanın-ölçümleri).
+**There is a rival we haven't beaten yet:** in rehearsals that play the assistant of a shop with two owners, an agent that keeps its own file of notes passed 7 of 7 checks in the last one, and the agent with alwaysMem passed 4. Most of the loss comes from keeping people apart. All the results, the bad ones too, are [in the architecture](mimari.md#2-aşamanın-ölçümleri) (in Turkish).
 
-## Durum
+## Status
 
-- **Hazır:** olay kaydı, görevler, sözler, çift iş koruması, uyarılar, bellek ajanı, graf soruları, kişiler, Claude Code, Hermes, MCP ve HTTP bağlantıları.
-- **Sırada:** gerçek bir ajanla 7 günlük deneme, sonra [ders çıkarma ve kendini geliştirme](mimari.md#yapım-sırası).
+- **Ready:** the event log, tasks, promises, protection against doing a job twice, hints, the memory agent, questions to the graph, several people, and the connections to Claude Code, Hermes, MCP and HTTP.
+- **Next:** a 7-day trial with a real agent, and then [lessons and self-improvement](mimari.md#yapım-sırası) (in Turkish).
 
-Bilmeniz gereken sınırlar:
+Limits you should know:
 
-- Yalnızca Linux'ta denendi.
-- Arama kelimeyle çalışır, anlamca yakın ama kelimesi farklı notu bulmaz.
-- Dosyaları yalnızca sizin kullanıcınız okuyabilir, ama şifreli değildirler.
-- Kişileri ayrı tutmak bir süzgeçtir, kilit değil: terminal kullanabilen bir ajan dosyaları okuyabilir.
+- It has only been tried on Linux.
+- The search goes by words. It doesn't find a note that means the same in other words.
+- Only your user can read the files, but they aren't encrypted.
+- Keeping people apart is a filter, not a lock: an agent with a shell can read the files.
 
-## Belgeler
+## Documentation
 
-| Belge | İçinde ne var |
+| Page | What is in it |
 |---|---|
-| [Ajanınıza takın](docs/baglama.md) | Beş an, Python, HTTP, Claude Code, Hermes, MCP |
-| [İşler, sözler ve kurallar](docs/isler-ve-kurallar.md) | Çift iş koruması, takvim, uyarılar, kurallarınız, ayarlar |
-| [Bellek ajanı](docs/bellek-ajani.md) | Açmak, sınırlamak, neye baktığını görmek, ömür özeti |
-| [Notlar](docs/notlar.md) | Terminal komutları, arama, dışarıdan gelen bilgi, graf soruları |
-| [Birden çok kişi](docs/kisiler.md) | Kim neyi duyar, gruplar, herkese açık konular |
-| [Dosyalar ve gizlilik](docs/dosyalar.md) | Neyin nerede durduğu, yedek, gerçekten silmek |
-| [Mimari](mimari.md) | Tasarım, kararlar, ölçümler, yapım sırası |
-| [Kaynak listesi](memories.md) | Ajan belleği üzerine okuduklarımız |
+| [Connect your agent](docs/connecting.md) | The five moments, Python, HTTP, Claude Code, Hermes, MCP |
+| [Jobs, promises and rules](docs/jobs-and-rules.md) | Protection against doing a job twice, schedules, hints, your rules, settings |
+| [The memory agent](docs/memory-agent.md) | Turning it on, limiting it, seeing what it looked at, the life so far |
+| [Notes](docs/notes.md) | Terminal commands, search, what comes from outside, questions to the graph |
+| [Several people](docs/people.md) | Who hears what, groups, topics that are open to everybody |
+| [Files and privacy](docs/files.md) | What is where, backups, deleting for real |
+| [Architecture](mimari.md) (in Turkish) | The design, the decisions, the measurements, what gets built when |
+| [Reading list](memories.md) (in Turkish) | What we read about memory for agents |
 
-## Geliştirme
+## Development
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
-cargo install --locked --path crates/cli    # kendi değişikliğinizi kurar
+cargo install --locked --path crates/cli    # installs your own changes
 ```
 
-Testler diske çok yazar. Linux'ta `TMPDIR=/dev/shm` ile belirgin biçimde hızlanır.
+The tests write a lot to disk. On Linux, `TMPDIR=/dev/shm` makes them much faster.
 
-- `crates/core` belleğin kendisi. `crates/cli` komutlar, MCP, HTTP ve Claude Code çeviricisi. `connectors/hermes` Hermes eklentisi.
-- [thirty_days.rs](crates/cli/tests/thirty_days.rs), hızlı saatle 30 gün yaşayan ve rastgele öldürülen bir ajandır: hiçbir iş iki kez yapılmamalı, hiçbir söz düşmemelidir.
-- [test_in_hermes.py](connectors/hermes/test_in_hermes.py) eklentiyi kurulu Hermes'in içinde, hesap kullanmadan dener.
+- `crates/core` is the memory itself. `crates/cli` has the commands, MCP, HTTP and the translator for Claude Code. `connectors/hermes` is the Hermes plugin.
+- [thirty_days.rs](crates/cli/tests/thirty_days.rs) is an agent that lives for 30 days on a fast clock and gets killed at random: no job may be done twice, and no promise may be dropped.
+- [test_in_hermes.py](connectors/hermes/test_in_hermes.py) tries the plugin inside an installed Hermes, without an account.
+
+## License
+
+[MIT](LICENSE). You may use, change and share it, as long as you keep the copyright line and the license text.
 
 <p align="center"><sub>
-Görseldeki <b>quipu</b>: İnkalar kayıtlarını düğümlü iplerde tutardı. Burada da ana ip hiç bitmeyen kayıttır, sarkan her ip bir oturum, her düğüm bir adımdır. Kaynağı <a href="docs/images/banner.html">banner.html</a>.
+The picture is a <b>quipu</b>: the Inca kept their records in knotted cords. Here too, the main cord is the log that never ends, every cord that hangs from it is a session, and every knot is a step. It is drawn by <a href="docs/images/banner.html">banner.html</a>.
 </sub></p>

@@ -1,6 +1,6 @@
 # Ajanınıza takın
 
-[← README](../README.md)
+[← README](../../README.tr.md) · [English](../connecting.md)
 
 | Ajanınız | Nereye bakmalı |
 |---|---|
@@ -40,7 +40,7 @@ Modelin belleği kendisinin de kullanması için `alwaysmem tools` komutu araçl
 
 ## Python
 
-[alwaysmem.py](../examples/python/alwaysmem.py) dosyasını ajanınızın yanına kopyalayın, Python'dan başka bir şey istemez. [agent.py](../examples/python/agent.py) ise OpenAI sohbet API'sini konuşan her sunucuyla çalışan, terminal kullanan eksiksiz bir ajandır.
+[alwaysmem.py](../../examples/python/alwaysmem.py) dosyasını ajanınızın yanına kopyalayın, Python'dan başka bir şey istemez. [agent.py](../../examples/python/agent.py) ise OpenAI sohbet API'sini konuşan her sunucuyla çalışan, terminal kullanan eksiksiz bir ajandır.
 
 ## HTTP
 

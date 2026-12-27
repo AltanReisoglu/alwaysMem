@@ -1,6 +1,6 @@
 # Dosyalar ve gizlilik
 
-[← README](../README.md)
+[← README](../../README.tr.md) · [English](../files.md)
 
 ## Nerede ne var
 
