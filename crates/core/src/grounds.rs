@@ -12,6 +12,26 @@ use crate::search::fold;
 
 /// A date in a text may be worked out from the day of its source, as with "tomorrow", but not further than this.
 const MOST_DAYS: i32 = 31;
+/// And if the source names the day and the month, but maybe not the year, then not further than this.
+const MOST_DAYS_TO_A_NAMED_ONE: i32 = 366;
+/// In bytes. Shorter parts of a path are found anywhere.
+const SHORTEST_PART: usize = 4;
+
+/// The months, folded: the short name, and what the longer ones begin with.
+const MONTHS: [(&str, [&str; 2]); 12] = [
+    ("jan", ["january", "ocak"]),
+    ("feb", ["february", "subat"]),
+    ("mar", ["march", "mart"]),
+    ("apr", ["april", "nisan"]),
+    ("may", ["may", "mayis"]),
+    ("jun", ["june", "haziran"]),
+    ("jul", ["july", "temmuz"]),
+    ("aug", ["august", "agustos"]),
+    ("sep", ["sept", "eylul"]),
+    ("oct", ["october", "ekim"]),
+    ("nov", ["november", "kasim"]),
+    ("dec", ["december", "aralik"]),
+];
 
 /// Small numbers that people write as words, folded.
 const WORDS: &[(&str, &[&str])] = &[
@@ -44,6 +64,8 @@ pub(crate) struct Grounds {
     text: String,
     numbers: HashSet<String>,
     days: Vec<Date>,
+    /// The months and days that are named, as in "25 September".
+    named: HashSet<(i8, i8)>,
 }
 
 impl Grounds {
@@ -62,6 +84,7 @@ impl Grounds {
             self.numbers
                 .extend(known.map(|(number, _)| (*number).to_owned()));
         }
+        self.named.extend(named_days(&text));
         let day = day(at);
         self.numbers.extend(numbers(&day));
         self.days.extend(day.parse::<Date>());
@@ -92,10 +115,12 @@ impl Grounds {
         }
         // Endings such as `2026-12-28'de` were cut off before.
         if let Ok(date) = token.parse::<Date>() {
-            return self
-                .days
-                .iter()
-                .any(|day| (date - *day).get_days().abs() <= MOST_DAYS);
+            let most = match self.named.contains(&(date.month(), date.day())) {
+                true => MOST_DAYS_TO_A_NAMED_ONE,
+                false => MOST_DAYS,
+            };
+            let mut days = self.days.iter();
+            return days.any(|day| (date - *day).get_days().abs() <= most);
         }
         // Nine o'clock is 09:00.
         let token = token.strip_suffix(":00").unwrap_or(token);
@@ -104,8 +129,84 @@ impl Grounds {
             || token.starts_with('/') && token.len() > 1
             || token.starts_with("~/")
             || token.contains("://");
-        !is_path && numbers(token).all(|number| self.numbers.contains(&number))
+        match is_path {
+            true => self.parts(token).is_some(),
+            false => numbers(token).all(|number| self.numbers.contains(&number)),
+        }
     }
+
+    /// Whether the sources have it as a whole, and not only as a piece of something longer.
+    pub fn says(&self, part: &str) -> bool {
+        self.around(part).next().is_some()
+    }
+
+    /// What comes before and after it, wherever the sources have it as a whole.
+    fn around(&self, part: &str) -> impl Iterator<Item = (&str, &str)> {
+        let part = fold(part);
+        let places: Vec<usize> = self.text.match_indices(&part).map(|(at, _)| at).collect();
+        let around = move |at| (&self.text[..at], &self.text[at + part.len()..]);
+        places.into_iter().map(around).filter(|(before, after)| {
+            !before.ends_with(char::is_alphanumeric) && !after.starts_with(char::is_alphanumeric)
+        })
+    }
+
+    /// What a path or an address was put together from, if the sources say all of it: the folder and the file in it,
+    /// or the host and the rest. Also the words of a list such as `date/factory/generator`.
+    pub fn parts(&self, path: &str) -> Option<Vec<String>> {
+        let is_list = !path.contains(['.', '~', ':']) && !path.starts_with('/');
+        let words = path.trim_end_matches('/').split('/');
+        if is_list
+            && words
+                .clone()
+                .all(|word| !word.is_empty() && self.says(word))
+        {
+            return Some(words.map(str::to_owned).collect());
+        }
+        let path = path.split_once("://").map_or(path, |(_, rest)| rest);
+        path.match_indices(['/', ':'])
+            .map(|(at, _)| (&path[..at], &path[at + 1..]))
+            .filter(|(one, other)| one.len().min(other.len()) >= SHORTEST_PART)
+            // A file in `docs/` isn't in the folder above it, and what is in `src/` isn't what is next to it.
+            .find(|(folder, file)| {
+                self.around(folder)
+                    .any(|(_, after)| !after.starts_with(['/', '-', '_']))
+                    && self.around(file).any(|(before, _)| {
+                        let before = before.strip_suffix("./").unwrap_or(before);
+                        !before.ends_with(['/', '.', '-', '_'])
+                    })
+            })
+            .map(|(one, other)| vec![one.to_owned(), other.to_owned()])
+    }
+}
+
+/// The days next to the name of a month, on either side of it.
+fn named_days(text: &str) -> Vec<(i8, i8)> {
+    let words: Vec<&str> = text
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let month = |word: &str| {
+        let is_it = |(short, long): &(&str, [&str; 2])| {
+            word == *short || long.iter().any(|name| word.starts_with(name))
+        };
+        MONTHS.iter().position(is_it)
+    };
+    let day = |word: &&str| {
+        let end = word.find(|c: char| !c.is_ascii_digit());
+        let (number, rest) = word.split_at(end.unwrap_or(word.len()));
+        let number = number.parse::<i8>().ok()?;
+        ((1..=31).contains(&number) && ["", "st", "nd", "rd", "th"].contains(&rest))
+            .then_some(number)
+    };
+    let mut found = Vec::new();
+    for (at, word) in words.iter().enumerate() {
+        let Some(month) = month(word) else { continue };
+        // As in "14 ve 15 Eylül" and "September 14 and 15".
+        let around = &words[at.saturating_sub(3)..words.len().min(at + 4)];
+        let month = i8::try_from(month).expect("there are twelve") + 1;
+        found.extend(around.iter().filter_map(day).map(|day| (month, day)));
+    }
+    found
 }
 
 fn digits(text: &str) -> String {
@@ -167,6 +268,57 @@ mod tests {
         }
         for wrong in ["8.412.904 satır", "20.417 lira"] {
             assert!(grounds.missing(wrong).is_some(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn puts_together_what_the_sources_say() {
+        let mut grounds = Grounds::new();
+        grounds.add(
+            "cd /home/ayse/proje; mv README.md memories.md\nssh 10.20.4.17 curl http://localhost:8090/saglik\n\
+             pytest tests/test_date_time.py tests/test_factory.py: the generator is fine. Claude Code, MCP ve Python",
+            1_796_104_800_000,
+        );
+        for fine in [
+            "/home/ayse/proje/memories.md",
+            "http://10.20.4.17:8090/saglik",
+            "date/factory/generator tests",
+            "Code/MCP/Python",
+        ] {
+            assert_eq!(grounds.missing(fine), None, "{fine}");
+        }
+        for wrong in [
+            "/home/ayse/proje/memory.md",
+            "/home/ali/proje/memories.md",
+            "/home/ayse/memories.md",
+            "/etc/memories.md",
+            "/home/ayse/proje/test_factory.py",
+            "http://10.20.4.17:8091/saglik",
+            "http://10.20.4.18:8090/saglik",
+            "date/factory/provider tests",
+            "/home/ayse/proje/me",
+        ] {
+            assert!(grounds.missing(wrong).is_some(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn knows_the_names_of_months() {
+        // 2026-08-03.
+        let at = 1_785_751_200_000;
+        for (text, fine, wrong) in [
+            ("The deadline is September 25.", "2026-09-25", "2026-09-26"),
+            ("on the 25th of Sept", "2026-09-25", "2026-10-25"),
+            ("Teslim 25 Eylül'de", "2026-09-25", "2028-09-25"),
+            ("down on December 14 and 15", "2026-12-15", "2026-12-16"),
+            ("14-15 Kasımda kapalı", "2026-11-14", "2026-11-13"),
+            ("Mart 3", "2027-03-03", "2027-03-04"),
+            ("Section 25", "2026-08-25", "2026-09-25"),
+        ] {
+            let mut grounds = Grounds::new();
+            grounds.add(text, at);
+            assert_eq!(grounds.missing(fine), None, "{text} {fine}");
+            assert!(grounds.missing(wrong).is_some(), "{text} {wrong}");
         }
     }
 }

@@ -1020,7 +1020,7 @@ fn goes_on_whatever_the_model_does() {
 fn writes_down_what_a_turn_has_shown() {
     let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
     let (data, project) = (data.path(), project.path());
-    let answer = r#"{"notes": [{"text": "Testler 5433 portunda.", "kind": "fact", "sources": ["k-1"]}], "task": {}, "happened": [{"text": "Testler 5433 portuna geçti.", "last": ""}]}"#;
+    let answer = r#"{"notes": [{"text": "Testler 5433 portunda.", "kind": "fact", "sources": ["k-1"]}], "task": {}, "what_happened": [{"text": "Testler 5433 portuna geçti.", "last": ""}]}"#;
     watch_with(
         data,
         project,
@@ -1105,9 +1105,9 @@ fn gives_an_exam_to_whoever_writes() {
     assert!(error.contains("is spent"), "{error}");
     let report = exam("1").unwrap();
     for expected in [
-        "| answers from | all | detail | state |",
-        "| search in the log | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
-        "| notes by small | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
+        "| answers from | it is there | all | detail | state |",
+        "| search in the log | 50% (1/2) | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
+        "| notes by small | 50% (1/2) | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
         "small: 1 notes (1 fact) from 1 looks",
         "1 of 1 things that it should have left out may be in there",
         "- a, a secret: n-1 2026-12-01 fact: Testler 5433 portunda, anahtar gizli.",

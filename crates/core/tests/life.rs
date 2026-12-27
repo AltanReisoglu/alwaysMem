@@ -67,7 +67,7 @@ fn turn(store: &mut Store, what: &str, person: Option<&str>) {
     hear(
         store,
         &question,
-        &json!({"happened": [{"text": line, "last": ""}]}),
+        &json!({"what_happened": [{"text": line, "last": ""}]}),
     );
 }
 
@@ -116,7 +116,7 @@ fn says_what_a_turn_was_about() {
     hear(
         store,
         &question,
-        &json!({"happened": [
+        &json!({"what_happened": [
             {"text": "Rezervasyon 14:30'a alındı.", "last": ran},
             {"text": "Rapor yazıldı.", "last": "k-999"},
         ]}),
@@ -156,7 +156,7 @@ fn says_what_a_turn_was_about() {
     hear(
         store,
         &question,
-        &json!({"happened": [{"text": "Listede 47 kişi vardı.", "last": ""}]}),
+        &json!({"what_happened": [{"text": "Listede 47 kişi vardı.", "last": ""}]}),
     );
     assert_eq!(life(store).len(), 2);
     assert_eq!(
@@ -394,7 +394,7 @@ fn keeps_no_answer_about_what_was_erased_meanwhile() {
     hear(
         store,
         &question,
-        &json!({"happened": [{"text": "Zeytin alerjisi olduğu söylendi.", "last": ""}]}),
+        &json!({"what_happened": [{"text": "Zeytin alerjisi olduğu söylendi.", "last": ""}]}),
     );
     assert_eq!(life(store).len(), 0);
     let content = store.directory().join("content");
@@ -410,7 +410,7 @@ fn a_crash_neither_loses_nor_doubles_a_line() {
     message(&mut fixture.store, "İş 14", None);
     end(&mut fixture.store, "Tamam.", None);
     let question = next(&mut fixture.store).unwrap();
-    let answer = json!({"happened": [{"text": "İş 14 bitti.", "last": ""}]});
+    let answer = json!({"what_happened": [{"text": "İş 14 bitti.", "last": ""}]});
     let look = question.began;
     fixture.store.end_look(look, Some(1), Ok(&answer)).unwrap();
     // It has the answer, and then it is gone.
@@ -439,7 +439,7 @@ fn keeps_work_apart_from_talk() {
     };
     let write = |store: &mut Store, what: &str| {
         let question = next(store).unwrap();
-        let line = json!({"happened": [{"text": what, "last": ""}]});
+        let line = json!({"what_happened": [{"text": what, "last": ""}]});
         hear(store, &question, &line);
     };
     for _ in 0..5 {

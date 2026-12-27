@@ -586,29 +586,36 @@ fn report(
 ) -> Result<()> {
     let kind = |each: &Answered| parts[each.part].questions[each.question].kind.as_str();
     let kinds: BTreeSet<&str> = answers.iter().map(kind).collect();
+    let of = |some: usize, answers: &[&Answered]| {
+        let share = 100.0 * some as f64 / answers.len().max(1) as f64;
+        format!("{share:.0}% ({some}/{})", answers.len())
+    };
     let share = |answers: &[&Answered]| {
         let right = answers.iter().filter(|each| each.is_right).count();
-        format!(
-            "{:.0}% ({right}/{})",
-            100.0 * right as f64 / answers.len().max(1) as f64,
-            answers.len()
-        )
+        of(right, answers)
+    };
+    // The reader judges one excerpt in ten otherwise when it is asked again. This doesn't depend on it.
+    let is_there = |each: &&&Answered| {
+        let words = folded_words(&each.excerpt);
+        let asked = &parts[each.part].questions[each.question];
+        asked.answer.iter().any(|right| has(&words, right))
     };
     println!(
-        "| answers from | all | {} |",
+        "| answers from | it is there | all | {} |",
         Vec::from_iter(&kinds)
             .iter()
             .map(|kind| kind.to_string())
             .collect::<Vec<_>>()
             .join(" | ")
     );
-    println!("|---|---|{}", "---|".repeat(kinds.len()));
+    println!("|---|---|---|{}", "---|".repeat(kinds.len()));
     for source in sources {
         let of_source: Vec<&Answered> = answers
             .iter()
             .filter(|each| each.source == *source)
             .collect();
-        let mut cells = vec![source.name(), share(&of_source)];
+        let there = of_source.iter().filter(is_there).count();
+        let mut cells = vec![source.name(), of(there, &of_source), share(&of_source)];
         for name in &kinds {
             let of_kind: Vec<&Answered> = of_source
                 .iter()

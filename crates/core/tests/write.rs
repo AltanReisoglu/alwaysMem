@@ -465,3 +465,50 @@ fn keeps_what_one_person_said_from_the_others() {
     );
     assert_eq!(heard.unwrap().context, "");
 }
+
+#[test]
+fn puts_a_path_together_from_two_steps() {
+    let mut fixture = Fixture::new();
+    let store = &mut fixture.store;
+    let place = step(store, "pwd", "/home/ayse/proje", true);
+    let file = step(store, "ls", "liste.md", true);
+    let said = end(store, "Liste hazır, 2 Mart'ta teslim.");
+    let question = next(store).unwrap();
+    hear(
+        store,
+        &question,
+        &json!({"notes": [
+            one("Liste /home/ayse/proje/liste.md dosyasında.", &[file]),
+            one("Teslim günü 2027-03-02.", &[said]),
+            one("Yedek /home/ayse/yedek/liste.md dosyasında.", &[file]),
+        ]}),
+    );
+    let notes = all(store);
+    assert_eq!(
+        texts(&notes),
+        [
+            "Liste /home/ayse/proje/liste.md dosyasında.",
+            "Teslim günü 2027-03-02."
+        ]
+    );
+    // It goes when either of them is erased.
+    assert_eq!(notes[0].sources, [file, place]);
+
+    // Everybody knows where the agent works.
+    let asked = message(store, "Rapor nerede?");
+    end(store, "rapor.md adıyla yazdım.");
+    let question = next(store).unwrap();
+    assert!(
+        question
+            .text
+            .ends_with("in the language of this: Rapor nerede?\n")
+    );
+    let place = project().project.unwrap();
+    let text = format!("Rapor {place}/rapor.md dosyasında.");
+    hear(
+        store,
+        &question,
+        &json!({"notes": [one(&text, &[said, asked])]}),
+    );
+    assert_eq!(texts(&all(store)).last(), Some(&text.as_str()));
+}
