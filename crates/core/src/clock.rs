@@ -29,3 +29,10 @@ pub fn local(milliseconds: u64) -> String {
 pub fn day(milliseconds: u64) -> String {
     local(milliseconds)[..10].to_owned()
 }
+
+/// When the day began where this computer is.
+pub(crate) fn midnight(milliseconds: u64) -> u64 {
+    let now = timestamp(milliseconds).to_zoned_datetime(TimeZone::system());
+    now.start_of_day()
+        .map_or(0, |start| start.timestamp().as_millisecond().max(0) as u64)
+}

@@ -74,7 +74,7 @@ pub(crate) fn wanted(query: &str) -> BTreeSet<String> {
 }
 
 /// How likely two folded words are forms of the same one, from 0 to 1.
-fn affinity(a: &str, b: &str) -> f64 {
+pub(crate) fn affinity(a: &str, b: &str) -> f64 {
     if a == b {
         return 1.0;
     }
@@ -108,12 +108,16 @@ fn affinity(a: &str, b: &str) -> f64 {
 }
 
 /// The words of a text, lowercase and without Turkish accents, so `IŞIK`, `ışık` and `isik` are the same.
-pub(crate) fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     fold(text)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .map(str::to_owned)
         .collect()
+}
+
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 pub(crate) fn fold(text: &str) -> String {

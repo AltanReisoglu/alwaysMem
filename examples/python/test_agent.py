@@ -73,7 +73,7 @@ class AgentTest(unittest.TestCase):
 
     def test_keeps_people_apart(self):
         ali, veli = (Memory(project="my-bot", person=name) for name in ("ali", "veli"))
-        self.assertNotIn("error", ali.tool("remember", text="The surprise party is on Friday"))
+        self.assertNotIn("error", ali.tool("remember", text="The surprise party is on Friday", share=False))
         self.assertIn("Friday", ali.message("When is the party?"))
         self.assertNotIn("Friday", veli.message("When is the party?") + veli.wake())
 

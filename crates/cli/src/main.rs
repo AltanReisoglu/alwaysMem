@@ -1,14 +1,19 @@
 //! `alwaysmem`: memory that outlives a session, for people at a terminal and for any agent.
 
+mod exam;
 mod hook;
+mod http;
 mod mcp;
+mod model;
 mod once;
 mod replay;
 mod show;
 mod tools;
+mod watch;
 
 use std::env;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -86,6 +91,8 @@ enum Command {
     },
     /// Correct a note. The old text stays behind the new one
     Update { id: Ref, text: String },
+    /// Say that a note is true although it came from outside, such as from a web page or a mail
+    Confirm { id: Ref },
     /// Hide a note. Its text stays on disk until `erase`
     Forget { id: Ref },
     /// Search the raw record of what agents did
@@ -94,6 +101,14 @@ enum Command {
         query: String,
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
+        /// Look in every project
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Show what happened so far, the older the coarser, or what one of these lines stands for
+    Life {
+        /// Such as k-12
+        id: Option<Ref>,
         /// Look in every project
         #[arg(short, long)]
         all: bool,
@@ -122,6 +137,12 @@ enum Command {
     Job { key: String, state: StateArgument },
     /// Show what something is linked to, such as n-12 or file:/full/path
     Links { what: String },
+    /// Answer one of five questions about how things go together, without a model
+    Graph {
+        question: tools::Question,
+        /// What it is about, such as n-12, k-12 or the path of a file. The last two questions don't need it
+        what: Option<String>,
+    },
     /// Destroy texts for good, after showing what will be gone
     Erase {
         /// Such as n-12, k-12, g-12 or y-12
@@ -142,11 +163,16 @@ enum Command {
     Ontology,
     /// Show how often the memory spoke up on its own, and what came of it
     Hints,
-    /// Show where the memory would have spoken up in a recorded run. It changes no memory
-    Replay {
-        /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
-        file: PathBuf,
+    /// A second agent that reads along: turn it on or off, or see what it does
+    Watch {
+        #[command(subcommand)]
+        command: watch::WatchCommand,
     },
+    /// Show where the memory would have spoken up in a recorded run. It changes no memory
+    Replay(replay::Replay),
+    /// See how much of recorded runs can still be answered from the notes that a model took. It asks models, and that
+    /// costs money
+    Exam(exam::Exam),
     /// Tell the memory about a moment in an agent's life. Takes JSON on standard input, and answers with JSON
     Agent { moment: MomentArgument },
     /// Run one of the tools for agents. Takes its input as JSON, here or on standard input, and answers with JSON
@@ -155,6 +181,15 @@ enum Command {
     Tools,
     /// Serve the tools over MCP, on standard input and output
     Serve,
+    /// Serve `agent` and `tool` over HTTP, for agents that can't start a program. Whoever asks needs the key in the
+    /// folder of the memory
+    Http {
+        #[arg(long, default_value_t = 7077)]
+        port: u16,
+        /// By default only this computer can ask. A container needs another address, such as 0.0.0.0
+        #[arg(long, default_value = "127.0.0.1")]
+        address: IpAddr,
+    },
     /// Answer a hook of Claude Code
     Hook,
 }
@@ -200,7 +235,33 @@ fn main() -> ExitCode {
 }
 
 fn run(arguments: Arguments) -> Result<ExitCode> {
+    // The second agent may ask an agent that has hooks of ours itself. What goes on there is none of our business.
+    if env::var_os(model::ASKING).is_some() {
+        match arguments.command {
+            Command::Hook => return Ok(ExitCode::SUCCESS),
+            Command::Agent { .. } => {
+                println!("{}", json!({"context": "", "allow": true}));
+                return Ok(ExitCode::SUCCESS);
+            }
+            _ => {}
+        }
+    }
     let directory = arguments.dir;
+    if let Command::Exam(exam) = &arguments.command {
+        let directory = directory.map_or_else(default_directory, Ok)?;
+        exam::run(&watch::Settings::read(&directory)?, exam)?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if let Command::Replay(asked) = &arguments.command {
+        let settings = match asked.watch {
+            true => Some(watch::Settings::read(
+                &directory.map_or_else(default_directory, Ok)?,
+            )?),
+            false => None,
+        };
+        replay::run(asked, settings.as_ref(), hints()?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let open = || open(directory);
     // The hooks and `agent` answer even if the memory can't be opened.
     if matches!(arguments.command, Command::Hook) {
@@ -216,13 +277,27 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     }
     let project = arguments.project.or_else(|| project_at(None));
     match arguments.command {
-        Command::Agent { moment } => return agent(open, project, arguments.person, moment),
-        Command::Tools => {
-            println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
+        Command::Agent { moment } => {
+            let moment = match moment {
+                MomentArgument::Wake => Moment::Wake,
+                MomentArgument::Message => Moment::Message,
+                MomentArgument::Before => Moment::Before,
+                MomentArgument::After => Moment::After,
+                MomentArgument::End => Moment::End,
+            };
+            let text = standard_input()?;
+            let (answer, error) = answer(open, project, arguments.person, moment, &text);
+            println!("{answer}");
+            return error.map_or(Ok(ExitCode::SUCCESS), Err);
+        }
+        Command::Http { port, address } => {
+            // Whoever asks is served from the same folder, whatever happens to the variables in the meantime.
+            let directory = open()?.directory().to_owned();
+            http::serve(&directory, address, port)?;
             return Ok(ExitCode::SUCCESS);
         }
-        Command::Replay { file } => {
-            replay::run(&file, hints()?)?;
+        Command::Tools => {
+            println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
             return Ok(ExitCode::SUCCESS);
         }
         Command::Ontology => {
@@ -303,6 +378,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             let new = store.update(id, Author::User, note)?.id();
             println!("{new} takes the place of {id}");
         }
+        Command::Confirm { id } => {
+            let new = store.confirm(id)?;
+            println!("{new} takes the place of {id}, as something that you say");
+        }
         Command::Forget { id } => {
             store.forget(id, Author::User)?;
             println!("forgot {id}");
@@ -315,6 +394,11 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             if steps.is_empty() {
                 println!("no steps found");
             }
+        }
+        Command::Life { id: Some(id), .. } => println!("{}", show::opened(&store.open_line(id)?)),
+        Command::Life { id: None, all } => {
+            let (lines, left_out) = store.life(scope(all), usize::MAX)?;
+            println!("{}", show::life(&lines, left_out));
         }
         Command::Tasks => println!("{}", show::tasks(&store.open_tasks(scope(false))?)),
         Command::Due { all, json } => {
@@ -352,6 +436,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
                 println!("{origin} {kind} {target}");
             }
         }
+        Command::Graph { question, what } => {
+            let found = store.ask(&context, question.into(), what.as_deref())?;
+            println!("{}", show::found(&found));
+        }
         Command::Erase {
             what,
             matching,
@@ -367,6 +455,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         }
         Command::Status => show_status(&mut store)?,
         Command::Hints => println!("{}", show::effects(&store.effects()?)),
+        Command::Watch { command } => watch::run(&mut store, &command)?,
         Command::Tool { name, input } => {
             let input = match input {
                 Some(input) => input,
@@ -380,8 +469,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             return Ok(status);
         }
         Command::Hook
+        | Command::Http { .. }
         | Command::Agent { .. }
-        | Command::Replay { .. }
+        | Command::Replay(_)
+        | Command::Exam(_)
         | Command::Tools
         | Command::Ontology => {
             unreachable!("they were handled above")
@@ -393,30 +484,25 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     Ok(status)
 }
 
-/// Answers an agent. It always gets JSON, and it may always go on, unless we can't tell
-/// whether a job with a key was done before.
-fn agent(
+/// Answers an agent. It always gets JSON, and it may always go on, unless we can't tell whether a job with a key was
+/// done before. If something went wrong, that comes with it.
+fn answer(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
     person: Option<String>,
-    moment: MomentArgument,
-) -> Result<ExitCode> {
-    let moment = match moment {
-        MomentArgument::Wake => Moment::Wake,
-        MomentArgument::Message => Moment::Message,
-        MomentArgument::Before => Moment::Before,
-        MomentArgument::After => Moment::After,
-        MomentArgument::End => Moment::End,
-    };
-    let text = standard_input()?;
+    moment: Moment,
+    text: &str,
+) -> (Value, Option<Box<dyn std::error::Error>>) {
     let answer = || -> Result<Value> {
-        let mut input: Input = serde_json::from_value(read_json(&text)?)?;
+        let mut input: Input = serde_json::from_value(read_json(text)?)?;
         input.project = input.project.or(project);
         input.person = input.person.or(person);
         let mut store = open()?;
+        let trouble = watch::attend(&mut store).err();
         let mut answer = serde_json::to_value(store.moment(moment, input)?)?;
         if matches!(moment, Moment::Wake | Moment::End) {
-            let told = store.refresh()?;
+            let mut told = store.refresh()?;
+            told.extend(trouble.map(|error| format!("the second agent isn't there: {error}")));
             if !told.is_empty() {
                 answer["told"] = json!(told);
             }
@@ -424,10 +510,7 @@ fn agent(
         Ok(answer)
     };
     match answer() {
-        Ok(answer) => {
-            println!("{answer}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(answer) => (answer, None),
         Err(error) => {
             let has_key = moment == Moment::Before && text.contains("\"key\"");
             let mut answer = json!({"context": "", "allow": !has_key, "error": error.to_string()});
@@ -436,8 +519,7 @@ fn agent(
                     "the memory can't tell whether this job was done before, so don't do it now"
                         .into();
             }
-            println!("{answer}");
-            Err(error)
+            (answer, Some(error))
         }
     }
 }

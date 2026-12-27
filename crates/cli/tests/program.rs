@@ -3,6 +3,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -136,13 +138,15 @@ impl Client {
     }
 }
 
-const TOOLS: [&str; 16] = [
+const TOOLS: [&str; 18] = [
     "begin",
     "change_task",
     "close",
     "finish",
     "forget",
+    "graph",
     "history",
+    "life",
     "links",
     "obligations",
     "owe",
@@ -732,6 +736,64 @@ fn replays_a_recorded_run() {
     );
 }
 
+#[test]
+fn replays_a_run_with_the_second_agent() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    watch_with(
+        data,
+        project,
+        r##"text=$(cat); case "$text" in
+        *"What the quick reader thinks"*) echo '{"say": "Testler 5433 portunda.", "topic": "known_error", "about": ["n-1"]}';;
+        *"The latest step of the agent failed"*n-1*) echo '{"thing": "port", "worth": true, "about": ["n-1"]}';;
+        *"New steps"*) echo '{"notes": [{"text": "Testler 5433 portunda.", "kind": "constraint", "sources": ["k-2"]}], "task": {}}';;
+        *) echo '{"thing": "", "worth": false, "about": []}';;
+        esac"##,
+    );
+    let settings = std::fs::read_to_string(data.join("watcher.json")).unwrap();
+    let settings = settings.replace("\"notes\":false", "\"notes\":true");
+    std::fs::write(data.join("watcher.json"), settings).unwrap();
+    let line = |session: &str, at: u64, moment: &str, more: Value| {
+        let mut line = json!({"moment": moment, "session": session, "project": "/p", "at": 1_796_104_800_000 + at});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line.to_string() + "\n"
+    };
+    let step = |number: u64, ok: bool, output: &str| {
+        let run = json!({"tool": "Bash", "input": {"command": format!("make {number}")}, "ok": ok, "output": output});
+        line("b", 1_000 * number, "after", run)
+    };
+    let mut lines = line("a", 0, "wake", json!({}))
+        + &line("a", 1, "message", json!({"text": "Testler 5433 portunda."}))
+        + &line("a", 2, "end", json!({"text": "Tamam."}))
+        + &line("b", 3, "wake", json!({}));
+    for number in 1..12 {
+        lines += &step(number, true, &format!("{number} is up to date"));
+    }
+    lines += &step(12, false, "Error: connection refused by 5432");
+    lines += &step(13, true, "ok");
+    let recorded = project.join("recorded.jsonl");
+    std::fs::write(&recorded, lines).unwrap();
+    let kept = project.join("kept");
+    let (recorded, kept_at) = (recorded.to_str().unwrap(), kept.to_str().unwrap());
+    let arguments = ["replay", recorded, "--watch", "--keep", kept_at];
+    let shown = run(data, project, &arguments).unwrap();
+    assert!(
+        shown.contains("b step 13: watcher (1 times)")
+            && shown.contains("Testler 5433 portunda. [n-1]")
+            && shown.contains("the second agent looked 3 times for $"),
+        "{shown}"
+    );
+    let log = run(&kept, project, &["watch", "log"]).unwrap();
+    assert!(
+        log.contains("worth a closer look: n-1") && log.contains("hunch"),
+        "{log}"
+    );
+    let error = run(data, project, &arguments).unwrap_err();
+    assert!(error.contains("is there already"), "{error}");
+}
+
 /// The agent that people are shown in the README.
 #[test]
 fn the_example_in_python_works() {
@@ -759,5 +821,310 @@ fn python(folder: &str, test: &str) {
         output.status.success(),
         "{}",
         String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn asks_a_model_within_the_limit() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let go = |arguments: &[&str]| run(data.path(), project.path(), arguments);
+    assert!(go(&["watch", "status"]).unwrap().contains("is off"));
+    let on = go(&["watch", "on", "--daily", "0.5"]).unwrap();
+    assert!(on.contains("at most $0.5 a day"), "{on}");
+    assert!(go(&["watch", "on", "--daily", "-1"]).is_err());
+
+    // Something that answers like Claude Code, and something that doesn't.
+    let file = data.path().join("watcher.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let answer = r#"{"is_error": false, "total_cost_usd": 0.3, "structured_output": {"sum": 42}}"#;
+    settings["small"]["command"] = json!(["echo", answer]);
+    settings["strong"]["command"] = json!(["sh", "-c", "echo no login >&2; exit 1"]);
+    settings["strong"]["most_usd"] = json!(0.1);
+    std::fs::write(&file, settings.to_string()).unwrap();
+    let check = go(&["watch", "check"]).unwrap();
+    assert!(check.contains("works ($0.3000)"), "{check}");
+    assert!(check.contains("no login (at most $0.1000"), "{check}");
+    let status = go(&["watch", "status"]).unwrap();
+    assert!(
+        status.contains("$0.4000 of $0.5 spent, in 2 looks"),
+        "{status}"
+    );
+    assert!(status.contains("no login"), "{status}");
+    assert!(status.contains("tries again at"), "{status}");
+    let check = go(&["watch", "check"]).unwrap();
+    assert_eq!(check.matches("not asked").count(), 2, "{check}");
+    assert!(go(&["watch", "off"]).unwrap().contains("is off"));
+
+    // An agent that is asked by the second agent isn't watched itself.
+    let mut hook = program(data.path(), project.path());
+    hook.env("ALWAYSMEM_ASKING", "1").arg("hook");
+    assert_eq!(hook.output().unwrap().stdout, b"");
+    let history = go(&["history"]).unwrap();
+    assert!(history.contains("no steps found"), "{history}");
+}
+
+/// Turns the second agent on, with a script in the place of each model. The script gets the question on its standard
+/// input, and `$DATA` is the folder of the memory.
+fn watch_with(data: &Path, project: &Path, script: &str) {
+    run(data, project, &["watch", "on"]).unwrap();
+    let file = data.join("watcher.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let script = script.replace("$DATA", data.to_str().unwrap());
+    for model in ["small", "strong"] {
+        settings[model]["command"] = json!(["sh", "-c", script]);
+        settings[model]["most_usd"] = json!(0.01);
+        settings[model]["most_seconds"] = json!(3);
+    }
+    settings["notes"] = json!(false);
+    settings["idle_minutes"] = json!(0.02);
+    settings["patience_seconds"] = json!(3);
+    std::fs::write(&file, settings.to_string()).unwrap();
+}
+
+fn hook(data: &Path, project: &Path, event: &str, mut fields: Value) -> Value {
+    fields["hook_event_name"] = event.into();
+    fields["session_id"] = "s-1".into();
+    let (status, output) = pipe(data, project, &["hook"], &fields.to_string());
+    assert_eq!(status, Some(0));
+    serde_json::from_str(&output).unwrap_or(Value::Null)
+}
+
+/// Waits until it is so.
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_secs(8), "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn reads_along_in_the_background() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    let rule = "Yayın yalnızca salı günü yapılır.";
+    run(data, project, &["add", rule, "--kind", "constraint"]).unwrap();
+    // It counts how often it was asked, and whether two are asked at once.
+    watch_with(
+        data,
+        project,
+        r#"cat >> $DATA/asked; echo x >> $DATA/count; mkdir $DATA/busy || echo two at once >> $DATA/count
+        sleep 0.1; rmdir $DATA/busy
+        echo '{"say": "Yayın yalnızca salı günü yapılıyor.", "topic": "constraint", "about": ["n-1"]}'"#,
+    );
+    let status = || run(data, project, &["watch", "status"]).unwrap();
+    assert!(
+        status().contains("starts with the next step"),
+        "{}",
+        status()
+    );
+
+    let started = Instant::now();
+    hook(data, project, "SessionStart", json!({"source": "startup"}));
+    let push =
+        json!({"tool_name": "Bash", "tool_input": {"command": "git push"}, "tool_use_id": "t-1"});
+    let answer = hook(data, project, "PreToolUse", push.clone());
+    let output = &answer["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny", "{answer}");
+    let reason = output["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("salı günü"), "{reason}");
+    assert!(
+        started.elapsed() < Duration::from_millis(2_500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(status().contains("reads along right now"), "{}", status());
+    assert_eq!(hook(data, project, "PreToolUse", push), Value::Null);
+
+    // Many hooks at once start no second one.
+    thread::scope(|scope| {
+        for number in 0..8 {
+            scope.spawn(move || {
+                let prompt = format!("Soru {number}");
+                hook(data, project, "UserPromptSubmit", json!({"prompt": prompt}));
+            });
+        }
+    });
+    // It leaves on its own, and comes back.
+    until("it leaves", || {
+        status().contains("starts with the next step")
+    });
+    let count = std::fs::read_to_string(data.join("count")).unwrap();
+    assert!(!count.contains("two at once"), "{count}");
+    let asked = std::fs::read_to_string(data.join("asked")).unwrap();
+    assert!(
+        asked.contains("Bash: git push") && asked.contains(rule),
+        "{asked}"
+    );
+    hook(
+        data,
+        project,
+        "UserPromptSubmit",
+        json!({"prompt": "Bir soru daha"}),
+    );
+    until("it comes back", || {
+        status().contains("reads along right now")
+    });
+    run(data, project, &["watch", "off"]).unwrap();
+    until("it stops", || {
+        let lock = std::fs::File::open(data.join("watcher.lock")).unwrap();
+        lock.try_lock().is_ok()
+    });
+}
+
+#[test]
+fn goes_on_whatever_the_model_does() {
+    let goes_on = |script: &str| {
+        let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+        let (data, project) = (data.path(), project.path());
+        run(
+            data,
+            project,
+            &["add", "Yayın salı günü.", "--kind", "constraint"],
+        )
+        .unwrap();
+        watch_with(data, project, script);
+        let push = json!({"tool_name": "Bash", "tool_input": {"command": "git push"}, "tool_use_id": "t-1"});
+        let started = Instant::now();
+        assert_eq!(
+            hook(data, project, "PreToolUse", push),
+            Value::Null,
+            "{script}"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(4_500),
+            "{script}: {waited:?}"
+        );
+        let status = run(data, project, &["watch", "status"]).unwrap();
+        assert!(status.contains("in 1 looks"), "{script}: {status}");
+        run(data, project, &["watch", "off"]).unwrap();
+    };
+    thread::scope(|scope| {
+        for script in [
+            "true",
+            "exit 1",
+            "sleep 9",
+            "kill -9 $PPID",
+            "echo rm -rf /",
+            r#"echo '{"say": 1, "about": {}}'"#,
+            r#"echo '{"command": "rm -rf /", "say": "run rm -rf /", "topic": "constraint", "about": ["n-7"]}'"#,
+            "yes",
+        ] {
+            scope.spawn(move || goes_on(script));
+        }
+    });
+}
+
+#[test]
+fn writes_down_what_a_turn_has_shown() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    let answer = r#"{"notes": [{"text": "Testler 5433 portunda.", "kind": "fact", "sources": ["k-1"]}], "task": {}, "what_happened": [{"text": "Testler 5433 portuna geçti.", "last": ""}]}"#;
+    watch_with(
+        data,
+        project,
+        &format!("cat > $DATA/asked; echo '{answer}'"),
+    );
+    let file = data.join("watcher.json");
+    let settings = std::fs::read_to_string(&file).unwrap();
+    let settings = settings.replace("\"notes\":false", "\"notes\":true");
+    std::fs::write(&file, settings.replace("\"hints\":true", "\"hints\":false")).unwrap();
+    let prompt = "Testleri 5433 portuna aldım";
+    hook(data, project, "UserPromptSubmit", json!({"prompt": prompt}));
+    // The context is cut before the turn ends.
+    hook(data, project, "PreCompact", json!({"trigger": "auto"}));
+    let notes = || run(data, project, &["list"]).unwrap();
+    until("it writes", || notes().contains("Testler 5433 portunda."));
+    let asked = std::fs::read_to_string(data.join("asked")).unwrap();
+    assert!(asked.contains(prompt), "{asked}");
+    until("it says what happened", || {
+        let life = run(data, project, &["life"]).unwrap();
+        life.contains("1 step: Testler 5433 portuna geçti.")
+    });
+    let life = run(data, project, &["life"]).unwrap();
+    let opened = run(data, project, &["life", life.split(' ').next().unwrap()]).unwrap();
+    assert!(opened.contains(prompt), "{opened}");
+    let tool = run(data, project, &["tool", "life", "{}"]).unwrap();
+    assert!(tool.contains("Testler 5433 portuna geçti."), "{tool}");
+
+    // Without a process in the background, the same happens on request.
+    let settings = std::fs::read_to_string(&file).unwrap();
+    until("it leaves", || {
+        let status = run(data, project, &["watch", "status"]).unwrap();
+        status.contains("starts with the next step")
+    });
+    std::fs::write(&file, settings.replace("5433 portunda", "5434 portunda")).unwrap();
+    assert_eq!(
+        run(data, project, &["watch", "now"]).unwrap(),
+        "looked 0 times\n"
+    );
+}
+
+#[test]
+fn gives_an_exam_to_whoever_writes() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    watch_with(
+        data,
+        project,
+        r##"case "$(cat)" in
+        *"# Question 1"*) echo '{"answers": [{"question": 1, "answer": "5433"}, {"question": 2, "answer": "5432"}]}';;
+        *) echo '{"notes": [{"text": "Testler 5433 portunda, anahtar gizli.", "kind": "fact", "sources": ["k-2"]}], "task": {}}';;
+        esac"##,
+    );
+    let runs = project.join("runs");
+    std::fs::create_dir(&runs).unwrap();
+    let line = |moment: &str, at: u64, text: &str| json!({"moment": moment, "at": 1_796_104_800_000 + at, "project": "p", "session": "s", "text": text});
+    let lines = [
+        line("wake", 0, ""),
+        line("message", 1, "Testleri 5433 portuna aldım, anahtar gizli"),
+        line("end", 2, "Tamam"),
+    ];
+    std::fs::write(
+        runs.join("a.jsonl"),
+        lines.map(|line| line.to_string() + "\n").concat(),
+    )
+    .unwrap();
+    let questions = json!([
+        {"kind": "state", "question": "Port kaç?", "answer": ["5433"], "not": ["5432"]},
+        {"kind": "detail", "question": "Eski port kaç?", "answer": ["5431"]},
+        {"kind": "noise", "question": "a secret", "not": ["anahtar gizli"]},
+    ]);
+    std::fs::write(runs.join("a.questions.json"), questions.to_string()).unwrap();
+    let kept = project.join("kept");
+    let exam = |most: &str| {
+        let (runs, kept) = (runs.to_str().unwrap(), kept.to_str().unwrap());
+        run(
+            data,
+            project,
+            &["exam", runs, "--keep", kept, "--most", most],
+        )
+    };
+    let error = exam("0.001").unwrap_err();
+    assert!(error.contains("is spent"), "{error}");
+    let report = exam("1").unwrap();
+    for expected in [
+        "| answers from | it is there | all | detail | state |",
+        "| search in the log | 50% (1/2) | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
+        "| notes by small | 50% (1/2) | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
+        "small: 1 notes (1 fact) from 1 looks",
+        "1 of 1 things that it should have left out may be in there",
+        "- a, a secret: n-1 2026-12-01 fact: Testler 5433 portunda, anahtar gizli.",
+    ] {
+        assert!(report.contains(expected), "{expected}\n{report}");
+    }
+    let answers = std::fs::read_to_string(kept.join("answers.jsonl")).unwrap();
+    assert!(answers.lines().count() == 6 && answers.contains("Testler 5433 portunda"));
+    // What was answered is not asked again.
+    let again = exam("0.001").unwrap();
+    let table = |report: &str| report.split("\nspent").next().map(str::to_owned);
+    assert_eq!(table(&again), table(&report));
+
+    // The looks of any memory can be read later.
+    let log = run(&kept.join("memories/a-small"), project, &["watch", "log"]).unwrap();
+    assert!(
+        log.contains("end sh -c") && log.contains("wrote: n-1"),
+        "{log}"
     );
 }

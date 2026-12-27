@@ -10,6 +10,8 @@ use serde_json::json;
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::ontology::LinkKind;
+use crate::origin::{self, Origin};
+use crate::people::Listener;
 use crate::search::{self, Posting, Postings, fold, words};
 use crate::store::{Store, Writer};
 use crate::{doubts, rules, view};
@@ -39,6 +41,21 @@ impl NoteKind {
     }
 }
 
+/// A link that nobody has confirmed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Proposal {
+    pub link: LinkKind,
+    /// Such as `n-12` or `file:/full/path`.
+    pub to: String,
+}
+
+impl Proposal {
+    /// The name of the link in the view, which tells it from one that is known to hold.
+    pub(crate) fn name(link: LinkKind) -> String {
+        format!("{}?", link.name())
+    }
+}
+
 /// What the writer of a note gives.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,12 +76,18 @@ pub struct NewNote {
     /// The steps that show it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Ref>,
+    /// How it goes together with other things, as far as a model can tell.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub proposes: Vec<Proposal>,
     /// Keep it out of the files that are made for reading.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
     /// Tell it to everybody, and not just to the person who the agent is talking with.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub share: bool,
+    /// Only somebody else says so, such as a web page or a mail, and the user hasn't confirmed it. The code finds this out.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     /// For a note that is older than its place here. By default both are now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
@@ -103,12 +126,23 @@ pub struct Note {
     pub look_again: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub private: bool,
+    /// Only somebody else says so, such as a web page or a mail, and the user hasn't confirmed it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub outside: bool,
     /// The only person who gets to hear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub belongs_to: Option<String>,
 }
 
 impl NewNote {
+    /// All that it says.
+    fn everything(&self) -> String {
+        let more = [&self.reason, &self.condition, &self.when];
+        let more = more.into_iter().flatten().map(String::as_str);
+        let all: Vec<&str> = [self.text.as_str()].into_iter().chain(more).collect();
+        all.join(". ")
+    }
+
     /// What it leaves empty stays as it was.
     fn or(mut self, before: Note) -> NewNote {
         if self.kind == NoteKind::Fact {
@@ -127,6 +161,18 @@ impl NewNote {
 }
 
 impl Note {
+    /// All that it says.
+    pub(crate) fn everything(&self) -> String {
+        let more = [&self.reason, &self.condition, &self.when];
+        let more = more.into_iter().flatten().map(String::as_str);
+        let all: Vec<&str> = [self.text.as_str()]
+            .into_iter()
+            .chain(self.tags.iter().map(String::as_str))
+            .chain(more)
+            .collect();
+        all.join("\n")
+    }
+
     /// What a search looks at.
     fn searchable(&self) -> String {
         let more = [&self.reason, &self.condition];
@@ -179,7 +225,31 @@ impl Added {
 
 impl Store {
     /// The project of a note is the one in `context`. Leave it out for a note that holds everywhere.
+    /// What only somebody else says, such as a web page, is marked with that, and is no decision and no rule.
     pub fn add(&mut self, context: &Context, by: Author, note: NewNote) -> Result<Added> {
+        let origin = match by {
+            Author::User => Origin::User,
+            Author::Agent => {
+                origin::of_latest(&self.write()?, context, &note.everything(), &note.sources)?
+            }
+            _ => Origin::Other,
+        };
+        self.add_from(context, by, note, origin)
+    }
+
+    pub(crate) fn add_from(
+        &mut self,
+        context: &Context,
+        by: Author,
+        mut note: NewNote,
+        origin: Origin,
+    ) -> Result<Added> {
+        note.outside = origin == Origin::Outside;
+        if note.outside {
+            note.kind = NoteKind::Fact;
+            note.when = None;
+            note.share = false;
+        }
         let note = checked(note)?;
         let mut writer = self.write()?;
         let same: Option<u64> = writer
@@ -197,10 +267,11 @@ impl Store {
                 let before = current(writer.db(), old)?;
                 let is_tied = note.when.is_some() && note.when != before.when;
                 let is_shared = note.share && before.belongs_to.is_some();
-                if !is_tied && !is_shared {
+                let is_confirmed = before.outside && origin == Origin::User;
+                if !is_tied && !is_shared && !is_confirmed {
                     return Ok(Added::Existing(old));
                 }
-                // The same text, but now it goes with a step or is for everybody.
+                // The same text, but now it goes with a step, is for everybody, or is the word of the user.
                 (note.or(before), Some(old))
             }
         };
@@ -226,10 +297,57 @@ impl Store {
             person: before.belongs_to.clone(),
             ..Context::default()
         };
-        let note = checked(note.or(before))?;
+        let origin = match by {
+            Author::User => Origin::User,
+            _ => origin::of_latest(&writer, &context, &note.everything(), &note.sources)?,
+        };
+        let is_with_somebody = matches!(writer.store().listener, Listener::Person(Some(_)));
+        if origin == Origin::Outside
+            && (before.kind == NoteKind::Constraint
+                || before.belongs_to.is_none() && is_with_somebody)
+        {
+            return Error::invalid(format!(
+                "only somebody else says so, such as a web page or a mail, and that can't change {old}, which is a rule \
+                 or is for everybody. Save it as a note of its own, or ask the user"
+            ));
+        }
+        let was_outside = before.outside;
+        let mut note = note.or(before);
+        note.outside = match origin {
+            Origin::User => false,
+            Origin::Outside => true,
+            Origin::Other => was_outside,
+        };
+        if note.outside {
+            note.kind = NoteKind::Fact;
+        }
+        let note = checked(note)?;
         let id = Ref::Note(view::next_number(writer.db(), "last_n")?);
         let redacted = save(&mut writer, &context, by, id, note, Some(old))?;
         Ok(Added::New { id, redacted })
+    }
+
+    /// The user says that it is true, although it came from outside.
+    pub fn confirm(&mut self, what: Ref) -> Result<Ref> {
+        let mut writer = self.write()?;
+        let before = current(writer.db(), what)?;
+        if !before.outside {
+            return Error::invalid(format!("{what} isn't marked as coming from outside"));
+        }
+        let context = Context {
+            project: before.project.clone(),
+            person: before.belongs_to.clone(),
+            ..Context::default()
+        };
+        let note = NewNote {
+            text: before.text.clone(),
+            sources: before.sources.clone(),
+            ..NewNote::default()
+        };
+        let id = Ref::Note(view::next_number(writer.db(), "last_n")?);
+        let note = note.or(before);
+        save(&mut writer, &context, Author::User, id, note, Some(what))?;
+        Ok(id)
     }
 
     /// Hides a note, wherever its text turns up. The text stays on disk until it is erased.
@@ -362,6 +480,25 @@ pub(crate) fn latest(db: &Connection, scope: Scope, limit: usize) -> Result<Vec<
     rows.map(|row| read_note(&row?)).collect()
 }
 
+/// The latest notes of one kind.
+pub(crate) fn of_kind(
+    db: &Connection,
+    scope: Scope,
+    kind: NoteKind,
+    limit: usize,
+) -> Result<Vec<Note>> {
+    let (all, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
+         AND json_extract(note, '$.kind') = ?3 ORDER BY updated_at DESC, id DESC LIMIT ?4",
+    )?;
+    let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+    let rows = statement.query_map(params![all, project, kind.name(), limit], |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.map(|row| read_note(&row?)).collect()
+}
+
 /// The notes that are told again before a step.
 pub(crate) fn with_steps(db: &Connection, project: Option<&str>) -> Result<Vec<Note>> {
     let mut statement = db.prepare_cached(
@@ -466,8 +603,12 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 reports: Vec::new(),
                 look_again: None,
                 private: event.private,
+                outside: new.outside,
                 belongs_to: body.context.person.clone().filter(|_| !new.share),
             };
+            for each in &new.proposes {
+                view::link(db, &what.to_string(), &Proposal::name(each.link), &each.to)?;
+            }
             let erased = view::erased(db)?;
             let gone =
                 |source: &Ref| matches!(source, Ref::Event(number) if erased.contains(number));

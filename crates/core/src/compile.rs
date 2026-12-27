@@ -5,7 +5,7 @@
 
 use std::hash::{BuildHasher, Hasher, RandomState};
 
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::clock::local;
 use crate::doubts::{doubts, mark};
@@ -13,6 +13,7 @@ use crate::error::Result;
 use crate::event::{Context, Draft, Ref};
 use crate::notes::{self, Note, Scope};
 use crate::reflex::{self, Finding, Hint, Rule};
+use crate::speak;
 use crate::store::{Store, Writer};
 use crate::tasks;
 use crate::trace::{Recorded, brief, cut};
@@ -90,6 +91,28 @@ fn is_shown(db: &Connection, run: &str, what: Ref) -> Result<bool> {
         .query_row([run, &what.to_string()], |row| row.get(0))?)
 }
 
+/// Whether the agent has read this only a few steps ago, or has done or said what it comes from.
+pub(crate) fn is_fresh(db: &Connection, context: &Context, what: &str) -> Result<bool> {
+    let run = context.run_number();
+    let shown: Option<u64> = db
+        .prepare_cached("SELECT event FROM shown WHERE run = ?1 AND what = ?2")?
+        .query_row([&context.run(), what], |row| row.get(0))
+        .optional()?;
+    let own: Option<u64> = db
+        .prepare_cached(
+            "SELECT max(id) FROM (
+                SELECT id FROM event WHERE id = CAST(substr(?1, 3) AS INTEGER) AND ?1 GLOB 'k-*' AND run = ?2
+                UNION ALL SELECT id FROM event WHERE subject = ?1 AND run = ?2 AND author = 'agent'
+                UNION ALL SELECT event.id FROM link JOIN event ON event.id = CAST(substr(target, 3) AS INTEGER)
+                WHERE origin = ?1 AND link.kind = 'source' AND target GLOB 'k-*' AND run = ?2)",
+        )?
+        .query_row(params![what, run], |row| row.get(0))?;
+    match shown.max(own) {
+        Some(event) => Ok(reflex::steps_since(db, run, event)? < reflex::STEPS_BETWEEN),
+        None => Ok(false),
+    }
+}
+
 /// A note in the middle of the work.
 pub(crate) fn show(note: &Note) -> String {
     let mut text = note.text.clone();
@@ -129,17 +152,22 @@ impl Writer<'_> {
             }
         };
         let named = finding.steps.len().saturating_sub(MOST_STEPS_LOGGED);
+        let about = match &finding.said {
+            Some(said) => said.about.clone(),
+            None => finding.steps[named..]
+                .iter()
+                .copied()
+                .map(Ref::Event)
+                .collect(),
+        };
         Ok(Some(Told {
             text,
             hint: Hint {
                 rule: finding.rule,
                 times: finding.times,
-                about: finding.steps[named..]
-                    .iter()
-                    .copied()
-                    .map(Ref::Event)
-                    .collect(),
+                about,
                 held,
+                look: finding.said.as_ref().map(|said| said.look),
             },
             keys: finding.keys,
         }))
@@ -155,6 +183,10 @@ impl Writer<'_> {
         };
         Ok(Some(match finding.rule {
             Rule::Constraint => return Ok(None), // These are told by `remind`.
+            Rule::Watcher => match &finding.said {
+                Some(said) => speak::words(said),
+                None => return Ok(None),
+            },
             Rule::SameStep => format!(
                 "This step has now failed {times} times in the same way{error}. No other step has changed anything in \
                  between ({}).",

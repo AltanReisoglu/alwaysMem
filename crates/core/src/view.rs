@@ -12,10 +12,10 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::error::Result;
 use crate::event::{Body, Envelope, Kind};
 use crate::log::Position;
-use crate::{notes, obligations, people, tasks, trace};
+use crate::{life, notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 6;
+const SCHEMA_VERSION: i64 = 12;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -26,11 +26,14 @@ CREATE TABLE damaged (place TEXT);
 CREATE TABLE erased (event INTEGER PRIMARY KEY);
 CREATE TABLE event (
     id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, subject TEXT,
-    ok INTEGER, private INTEGER NOT NULL, project TEXT, session TEXT, agent TEXT, content TEXT, person TEXT
+    ok INTEGER, private INTEGER NOT NULL, project TEXT, session TEXT, agent TEXT, content TEXT, person TEXT,
+    run INTEGER
 );
 CREATE INDEX event_subject ON event (subject) WHERE subject IS NOT NULL;
 CREATE INDEX event_project ON event (project, id);
 CREATE INDEX event_kind ON event (kind, id);
+CREATE INDEX event_run ON event (run, id) WHERE run IS NOT NULL;
+CREATE TABLE member (person TEXT, place TEXT, PRIMARY KEY (person, place)) WITHOUT ROWID;
 CREATE TABLE link (origin TEXT, kind TEXT, target TEXT, PRIMARY KEY (origin, kind, target)) WITHOUT ROWID;
 CREATE INDEX link_target ON link (target);
 CREATE VIRTUAL TABLE trace USING fts5(text);
@@ -73,8 +76,38 @@ CREATE TABLE obligation (
 );
 CREATE TABLE job (
     project TEXT, key TEXT, state TEXT NOT NULL, at INTEGER NOT NULL, event INTEGER NOT NULL,
-    what TEXT, step INTEGER, person TEXT, PRIMARY KEY (project, key)
+    what TEXT, step INTEGER, guessed INTEGER NOT NULL, person TEXT, PRIMARY KEY (project, key)
 ) WITHOUT ROWID;
+CREATE TABLE look (
+    began INTEGER PRIMARY KEY, at INTEGER NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL, spent INTEGER NOT NULL,
+    model TEXT, answer INTEGER, failed TEXT, run INTEGER, until INTEGER
+);
+CREATE INDEX look_at ON look (at);
+CREATE INDEX look_run ON look (run, until);
+CREATE INDEX look_answered ON look (began) WHERE stage = 'answered';
+CREATE TABLE news (
+    run INTEGER, why TEXT, event INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (run, why)
+) WITHOUT ROWID;
+CREATE INDEX news_event ON news (event);
+CREATE TABLE watched (
+    run INTEGER PRIMARY KEY, is_small INTEGER NOT NULL DEFAULT 0, asked INTEGER, asked_at INTEGER,
+    wrote INTEGER NOT NULL DEFAULT 0, steps INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE box (
+    run INTEGER PRIMARY KEY, look INTEGER NOT NULL, why TEXT NOT NULL, until INTEGER NOT NULL, said TEXT NOT NULL
+);
+CREATE TABLE life (
+    id INTEGER PRIMARY KEY, level INTEGER NOT NULL, thread INTEGER NOT NULL, project TEXT, person TEXT, run INTEGER,
+    look INTEGER, first INTEGER NOT NULL, last INTEGER NOT NULL, steps INTEGER NOT NULL, since INTEGER NOT NULL,
+    until INTEGER NOT NULL, talk INTEGER NOT NULL, text TEXT NOT NULL, part_of INTEGER, asked INTEGER,
+    tries INTEGER NOT NULL
+);
+CREATE INDEX life_open ON life (thread, last) WHERE part_of IS NULL;
+CREATE INDEX life_part_of ON life (part_of);
+CREATE INDEX life_look ON life (look);
+CREATE TABLE again (
+    look INTEGER PRIMARY KEY, asked INTEGER, tries INTEGER NOT NULL, is_done INTEGER NOT NULL
+);
 ";
 
 pub(crate) struct View {
@@ -235,7 +268,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
     let context = body.map_or(&nowhere, |body| &body.context);
     let subject = event.subject.map(|subject| subject.to_string());
     db.prepare_cached(
-        "INSERT INTO event VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO event VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         event.id,
@@ -250,6 +283,8 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
         context.agent,
         event.content,
         context.person,
+        body.filter(|_| event.kind.is_step())
+            .map(|body| body.context.run_number()),
     ])?;
     let origin = subject.unwrap_or_else(|| format!("k-{}", event.id));
     for each in &event.links {
@@ -267,16 +302,26 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
             set_meta(db, key, number)?;
         }
     }
+    if let Some(look) = &event.look {
+        watch::apply(db, event, look, body)?;
+    }
+    if event.kind == Kind::Life {
+        life::apply(db, event, body)?;
+    }
     let Some(body) = body else { return Ok(()) };
     match event.kind {
         Kind::Wake | Kind::Message | Kind::Before | Kind::After | Kind::End => {
-            trace::apply(db, event, body)
+            if event.kind == Kind::Message {
+                people::apply(db, &body.context)?;
+            }
+            trace::apply(db, event, body)?;
+            watch::notice(db, event, body)
         }
         Kind::Note | Kind::Forget | Kind::Report => notes::apply(db, event, body),
         Kind::Task => tasks::apply(db, event, body),
         Kind::Obligation | Kind::Job | Kind::Missed => obligations::apply(db, event, body),
         Kind::Preferences => set_meta(db, "preferences", body.data["hash"].as_str()),
-        Kind::Suggestion | Kind::Erase | Kind::Import => Ok(()),
+        Kind::Suggestion | Kind::Look | Kind::Life | Kind::Erase | Kind::Import => Ok(()),
     }
 }
 

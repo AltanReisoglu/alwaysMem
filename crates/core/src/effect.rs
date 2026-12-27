@@ -64,6 +64,8 @@ fn goes_on(hint: &Row, own: Option<&Past>, next: &[Past]) -> bool {
         Rule::NoProgress => !next.iter().any(|after| after.changed),
         // The step was stopped, and the agent did nothing else before it tried again.
         Rule::Constraint => is_same(&next[0]),
+        // Nobody counts what this one is about, but it is meant to save the agent from trouble.
+        Rule::Watcher => next.iter().any(|after| after.ok == Some(false)),
     }
 }
 

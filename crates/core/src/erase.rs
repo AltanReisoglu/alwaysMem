@@ -69,7 +69,7 @@ impl Store {
                 targets.extend(events_about(db, Ref::Note(*id))?);
             }
             let mut statement = db.prepare(
-                "SELECT event.id, event.kind, event.content, note.id FROM event
+                "SELECT event.id, event.kind, event.content, note.id, event.subject FROM event
                  LEFT JOIN note ON note.event = event.id AND note.state = 'active'
                  WHERE event.content IS NOT NULL ORDER BY event.id",
             )?;
@@ -79,6 +79,7 @@ impl Store {
                     kind: row.get(1)?,
                     content: row.get(2)?,
                     note: row.get(3)?,
+                    subject: row.get(4)?,
                 })
             })?;
             Ok((targets, notes, rows.collect::<rusqlite::Result<Vec<_>>>()?))
@@ -90,6 +91,7 @@ impl Store {
         }
 
         let mut plan = ErasePlan::default();
+        let mut looks = HashSet::new();
         let mut wanted = HashSet::new();
         if let Some(text) = &request.matching {
             let text = fold(text.trim());
@@ -134,6 +136,43 @@ impl Store {
                     {
                         plan.keys.push(key.to_owned());
                     }
+                }
+            }
+        }
+        // The second agent may have put it into words of its own, wherever it got to read it.
+        let mut gone: HashSet<String> = targets
+            .iter()
+            .map(|id| Ref::Event(*id))
+            .chain(notes.iter().map(|id| Ref::Note(*id)))
+            .chain(request.what.iter().copied())
+            .map(|what| what.to_string())
+            .collect();
+        // The lines that one look wrote about the life of the agent are written anew together.
+        let is_line = |row: &&Row| row.kind == "life";
+        for row in rows.iter().filter(is_line) {
+            if let (true, Some(look)) = (targets.contains(&row.id), &row.subject) {
+                looks.insert(look.clone());
+            }
+        }
+        for row in rows.iter().filter(|row| row.kind == "look" || is_line(row)) {
+            let began = row.subject.clone().unwrap_or(format!("k-{}", row.id));
+            let Some(body) = self.body(Some(&row.content))? else {
+                continue;
+            };
+            let read = [&body.data["read"], &body.data["from"]];
+            let mut read = read.into_iter().filter_map(Value::as_array).flatten();
+            if read.any(|what| what.as_str().is_some_and(|what| gone.contains(what))) {
+                looks.insert(began.clone());
+            }
+            let follows = row.subject.is_some() || is_line(&row);
+            if follows && looks.contains(&began) {
+                if targets.insert(row.id) {
+                    let line = format!("{} {}", row.kind, brief(&body.data, 100));
+                    plan.events.insert(row.id, line);
+                }
+                // A coarser line that was made of this one comes later.
+                if is_line(&row) {
+                    gone.insert(Ref::Event(row.id).to_string());
                 }
             }
         }
@@ -213,6 +252,7 @@ struct Row {
     content: String,
     /// The note in use that it made.
     note: Option<u64>,
+    subject: Option<String>,
 }
 
 /// The note with those before and after it, which say much the same.

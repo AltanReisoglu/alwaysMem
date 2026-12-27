@@ -116,11 +116,11 @@ fn bot() -> Bot {
     let mut done = |name: &str, input: Value| it.done(ali, name, input);
     done(
         "remember",
-        json!({"text": "Hediye zümrüt olacak.", "sources": ["k-3"]}),
+        json!({"text": "Hediye zümrüt olacak.", "sources": ["k-3"], "share": false}),
     );
     done(
         "remember",
-        json!({"text": "Önce zümrüt fiyatına bak.", "kind": "constraint", "when": "./al.sh", "global": true}),
+        json!({"text": "Önce zümrüt fiyatına bak.", "kind": "constraint", "when": "./al.sh", "global": true, "share": false}),
     );
     done(
         "change_task",
@@ -196,6 +196,14 @@ fn hears_nothing_of_it(other: Option<&str>) {
             inputs.push(json!({"query": "hediye fiyat ara siparis", "all_projects": true}));
             inputs.push(json!({"limit": 50, "all_projects": true}));
             inputs.push(json!({"what": "file:/bot/liste.txt"}));
+            for (question, what) in [
+                ("rests_on", "/bot/liste.txt"),
+                ("about", "/bot/liste.txt"),
+                ("constraints", ""),
+                ("unexplained", ""),
+            ] {
+                inputs.push(json!({"question": question, "what": what}));
+            }
             inputs.push(json!({"text": "Hediye sürpriz.", "sources": ["k-3"]}));
             for input in inputs {
                 let named = input.to_string();
@@ -250,6 +258,10 @@ fn it_is_still_there_for_its_person_and_for_the_owner() {
     ] {
         assert!(wake.contains(text), "{text}: {wake}");
     }
+    // He has just read it, so the step isn't stopped before a while has passed.
+    for number in 0..10 {
+        it.step(Some("ali"), &format!("cat {number}.txt"), "", true);
+    }
     let stopped = it.step(Some("ali"), "./al.sh", "", true);
     assert!(stopped.contains("Önce zümrüt fiyatına bak."), "{stopped}");
 
@@ -291,12 +303,20 @@ fn sharing_takes_a_word() {
     let again = it.done(
         Some("veli"),
         "remember",
-        json!({"text": "Hediye zümrüt olacak."}),
+        json!({"text": "Hediye zümrüt olacak.", "share": false}),
     );
     assert_eq!(again["new"], true);
 
     let text = "Depo saat 18:00 kapanır.";
-    let first = it.done(Some("ali"), "remember", json!({"text": text}));
+    // Who gets to know it can't be guessed.
+    let (asked, ok) = it.tool(Some("ali"), "remember", json!({"text": text}));
+    assert!(!ok && asked.contains("`share`"), "{asked}");
+    assert!(!hears(&mut it, Some("ali"), text));
+    let first = it.done(
+        Some("ali"),
+        "remember",
+        json!({"text": text, "share": false}),
+    );
     assert!(!hears(&mut it, Some("veli"), text) && !hears(&mut it, None, text));
     let shared = it.done(
         Some("ali"),
@@ -357,4 +377,49 @@ fn claude_code_and_mcp_know_who_is_there() {
         assert!(heard.contains("\"id\":2"), "{heard}");
         assert_eq!(heard.contains("Hediye zümrüt olacak."), hears, "{heard}");
     }
+}
+
+#[test]
+fn a_group_hears_only_what_was_said_in_it() {
+    let mut it = bot();
+    let hears = |it: &mut Bot, person: Option<&str>, text: &str| {
+        let answer = it.agent(person, "wake", json!({"source": "startup"}));
+        let found = it.done(person, "recall", json!({"query": text}));
+        let history = it.done(person, "history", json!({"query": text}));
+        let all = format!("{answer}{found}{history}").to_lowercase();
+        all.contains(text)
+    };
+    let group = Some("grup:7");
+    it.agent(
+        group,
+        "message",
+        json!({"text": "Toplantı limanda.", "speaker": "ali"}),
+    );
+    it.agent(
+        group,
+        "message",
+        json!({"text": "Olur, limanda buluşalım.", "speaker": "veli"}),
+    );
+    it.done(
+        group,
+        "remember",
+        json!({"text": "Toplantı limanda.", "share": false}),
+    );
+    // What Ali said alone stays out of the group, although he is in it.
+    assert!(!hears(&mut it, group, SECRET));
+    assert!(!hears(&mut it, Some("veli"), SECRET));
+    for (person, wanted) in [
+        (group, true),
+        (Some("ali"), true),
+        (Some("veli"), true),
+        (Some("can"), false),
+        (Some("grup:8"), false),
+        (None, false),
+    ] {
+        assert_eq!(hears(&mut it, person, "limanda"), wanted, "{person:?}");
+    }
+    // And who is in it is known from the log.
+    fs::remove_file(it.data.path().join("view.sqlite")).unwrap();
+    assert!(hears(&mut it, Some("veli"), "limanda"));
+    assert!(!hears(&mut it, Some("can"), "limanda"));
 }

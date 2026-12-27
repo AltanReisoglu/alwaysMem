@@ -16,6 +16,8 @@ use crate::command;
 use crate::error::Result;
 use crate::event::{Author, Body, Envelope, Kind, Ref};
 use crate::preferences::fnv;
+use crate::rules::ASKED;
+use crate::speak::Said;
 use crate::trace::collect;
 
 /// How many steps it looks back.
@@ -48,16 +50,19 @@ pub enum Rule {
     NoProgress,
     /// Not something that was counted, but a rule of the user or a constraint that goes with a step.
     Constraint,
+    /// Something that the second agent noticed.
+    Watcher,
 }
 
 impl Rule {
-    pub const ALL: [Rule; 6] = [
+    pub const ALL: [Rule; 7] = [
         Rule::SameStep,
         Rule::SameResult,
         Rule::SameError,
         Rule::NeverWorked,
         Rule::NoProgress,
         Rule::Constraint,
+        Rule::Watcher,
     ];
 
     pub fn name(self) -> &'static str {
@@ -68,6 +73,7 @@ impl Rule {
             Rule::NeverWorked => "never_worked",
             Rule::NoProgress => "no_progress",
             Rule::Constraint => "constraint",
+            Rule::Watcher => "watcher",
         }
     }
 
@@ -80,7 +86,7 @@ impl Rule {
         match self {
             Rule::SameStep => 2,
             Rule::SameResult | Rule::SameError | Rule::NoProgress => 3,
-            Rule::NeverWorked | Rule::Constraint => 1,
+            Rule::NeverWorked | Rule::Constraint | Rule::Watcher => 1,
         }
     }
 }
@@ -111,6 +117,9 @@ pub struct Hint {
     /// It was kept from the agent, to see how things go without it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub held: bool,
+    /// The look that it comes from, if the second agent noticed it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub look: Option<Ref>,
 }
 
 /// Something that could be said.
@@ -128,10 +137,17 @@ pub(crate) struct Finding {
     pub lap: usize,
     /// What was tried in between, oldest first.
     pub tried: Vec<u64>,
+    /// What the second agent says.
+    pub said: Option<Said>,
 }
 
 impl Finding {
-    fn new(rule: Rule, about: impl std::fmt::Display, times: usize, steps: Vec<u64>) -> Finding {
+    pub fn new(
+        rule: Rule,
+        about: impl std::fmt::Display,
+        times: usize,
+        steps: Vec<u64>,
+    ) -> Finding {
         Finding {
             rule,
             keys: vec![rule.key(about)],
@@ -140,6 +156,7 @@ impl Finding {
             detail: String::new(),
             lap: 0,
             tried: Vec::new(),
+            said: None,
         }
     }
 }
@@ -735,7 +752,34 @@ pub(crate) fn after_cut(db: &Connection, run: i64) -> Result<Option<Finding>> {
 }
 
 /// How many steps have to pass before the agent hears something again.
-const STEPS_BETWEEN: usize = 10;
+pub(crate) const STEPS_BETWEEN: usize = 10;
+
+/// How many steps of the run have ended after this event. It stops counting where nobody cares any more.
+pub(crate) fn steps_since(db: &Connection, run: i64, event: u64) -> Result<usize> {
+    Ok(db
+        .prepare_cached(
+            "SELECT count(*) FROM (SELECT kind FROM timeline WHERE run = ?1 AND event > ?2 LIMIT 100) WHERE kind = 0",
+        )?
+        .query_row(params![run, event], |row| row.get(0))?)
+}
+
+/// Whether enough steps have passed since the agent last heard something.
+pub(crate) fn may_speak(db: &Connection, run: i64) -> Result<bool> {
+    let last: Option<u64> = db
+        .prepare_cached(
+            "SELECT max(event) FROM hinted WHERE run = ?1 AND key NOT GLOB 'constraint:*'",
+        )?
+        .query_row([run], |row| row.get(0))?;
+    Ok(match last {
+        Some(last) => steps_since(db, run, last)? + 1 >= STEPS_BETWEEN,
+        None => true,
+    })
+}
+
+/// The same for the same tool with the same input.
+pub(crate) fn number_of(step: &Value) -> i64 {
+    Act::of(step).step
+}
 
 /// The first finding that is worth saying now. Being told all the time is as bad as never.
 pub(crate) fn choose(db: &Connection, run: i64, found: Vec<Finding>) -> Result<Option<Finding>> {
@@ -751,16 +795,7 @@ pub(crate) fn choose(db: &Connection, run: i64, found: Vec<Finding>) -> Result<O
     )?;
     let rows = statement.query_map([run], |row| Ok((row.get(0)?, (row.get(1)?, row.get(2)?))))?;
     let told: HashMap<String, (u64, usize)> = rows.collect::<rusqlite::Result<_>>()?;
-    if let Some(last) = told.values().map(|(event, _)| *event).max() {
-        let since: usize = db
-            .prepare_cached(
-                "SELECT count(*) FROM (SELECT kind FROM timeline WHERE run = ?1 AND event > ?2 LIMIT 100) WHERE kind = 0",
-            )?
-            .query_row(params![run, last], |row| row.get(0))?;
-        if since + 1 < STEPS_BETWEEN {
-            return Ok(None);
-        }
-    }
+    let may_speak = may_speak(db, run)?;
     let is_new = |finding: &Finding| {
         let mut known = finding.keys.iter().filter_map(|key| told.get(key));
         known.all(|(event, times)| {
@@ -769,7 +804,11 @@ pub(crate) fn choose(db: &Connection, run: i64, found: Vec<Finding>) -> Result<O
                 || finding.times >= 2 * times && finding.rule != Rule::NeverWorked
         })
     };
-    Ok(found.into_iter().find(is_new))
+    // What others will notice can't wait.
+    let is_urgent = |finding: &Finding| finding.said.as_ref().is_some_and(|said| said.is_urgent);
+    Ok(found
+        .into_iter()
+        .find(|finding| (may_speak || is_urgent(finding)) && is_new(finding)))
 }
 
 /// Takes in one event. `started` is what the step said about itself when it began.
@@ -783,6 +822,10 @@ pub(crate) fn apply(
     let project = body.context.project.as_deref();
     let data = &body.data;
     if let Some(hint) = &event.hint {
+        if let Some(Ref::Event(look)) = hint.look {
+            db.prepare_cached("DELETE FROM box WHERE look = ?1")?
+                .execute([look])?;
+        }
         let keys = data["hint_keys"].as_array().into_iter().flatten();
         let keys: Vec<&str> = keys.filter_map(Value::as_str).collect();
         for key in &keys {
@@ -798,6 +841,11 @@ pub(crate) fn apply(
                 Act::ended(data, started.clone()).step,
                 keys.join(" "),
             ])?;
+    }
+    let asked = data[ASKED].as_array().into_iter().flatten();
+    for key in asked.filter_map(Value::as_str) {
+        db.prepare_cached("INSERT OR REPLACE INTO hinted VALUES (?1, ?2, ?3, 1)")?
+            .execute(params![run, key, event.id])?;
     }
     let insert = "INSERT INTO timeline VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
     let plain = |kind: What, step: i64| -> Result<()> {
@@ -820,7 +868,7 @@ pub(crate) fn apply(
         Kind::Wake => {
             // What it was told before may be gone from its context.
             db.prepare_cached(
-                "DELETE FROM hinted WHERE run = ?1 AND (key GLOB 'never_worked:*' OR key GLOB 'constraint:*')",
+                "DELETE FROM hinted WHERE run = ?1 AND (key GLOB 'never_worked:*' OR key GLOB 'constraint:*' OR key GLOB 'watcher:*')",
             )?
             .execute([run])?;
             db.prepare_cached("INSERT OR REPLACE INTO woken VALUES (?1, ?2)")?

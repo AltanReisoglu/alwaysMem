@@ -5,17 +5,44 @@
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, process};
 
-use alwaysmem_core::{Hints, Input, Moment, Store};
+use alwaysmem_core::{Errand, Hints, Input, Moment, Plan, Purse, Store};
+use clap::Args;
 use serde_json::{Value, json};
 
-use crate::Result;
 use crate::hook::tool_step;
+use crate::model::millionths;
+use crate::watch::{Settings, dollars};
+use crate::{Result, watch};
+
+#[derive(Args)]
+pub struct Replay {
+    /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
+    file: PathBuf,
+    /// Let the second agent read along too. It asks models, and that costs money
+    #[arg(long)]
+    pub watch: bool,
+    /// The most that it may spend here, in dollars
+    #[arg(long, default_value_t = 0.5, requires = "watch")]
+    most: f64,
+    /// Keep the memory that comes of it in this folder, which must not be there yet
+    #[arg(long)]
+    keep: Option<PathBuf>,
+}
 
 /// A memory that is gone when this ends.
-struct Passing(PathBuf);
+pub struct Passing(pub PathBuf);
+
+impl Passing {
+    pub fn new(name: &str) -> Passing {
+        Passing(env::temp_dir().join(format!("alwaysmem-{name}-{}", process::id())))
+    }
+}
 
 impl Drop for Passing {
     fn drop(&mut self) {
@@ -23,9 +50,39 @@ impl Drop for Passing {
     }
 }
 
-pub fn run(path: &Path, hints: Hints) -> Result<()> {
-    let folder = Passing(env::temp_dir().join(format!("alwaysmem-replay-{}", process::id())));
-    let mut store = Store::open(&folder.0)?;
+/// `settings` are those of the second agent, if it reads along.
+pub fn run(asked: &Replay, settings: Option<&Settings>, hints: Hints) -> Result<()> {
+    let passing;
+    let folder = match &asked.keep {
+        Some(folder) if folder.exists() => {
+            return Err(format!("{} is there already", folder.display()).into());
+        }
+        Some(folder) => folder,
+        None => {
+            passing = Passing::new("replay");
+            &passing.0
+        }
+    };
+    // Until a line says when it was, it is now.
+    let now = Arc::new(AtomicU64::new(0));
+    let time = now.clone();
+    let clock = move || match time.load(Ordering::SeqCst) {
+        0 => match SystemTime::now().duration_since(UNIX_EPOCH) {
+            Ok(since) => u64::try_from(since.as_millis()).unwrap_or(u64::MAX),
+            Err(_) => 0,
+        },
+        at => at,
+    };
+    let mut store = Store::open_with(folder, Box::new(clock))?;
+    let plan = settings.map(|settings| Plan {
+        since: 0,
+        purse: Purse {
+            money: millionths(asked.most),
+            looks: u64::MAX,
+        },
+        patience: 0,
+        ..settings.plan_if_on()
+    });
     store.set_hints(Hints {
         hide_one_in: 0,
         ..hints
@@ -34,15 +91,19 @@ pub fn run(path: &Path, hints: Hints) -> Result<()> {
     let mut steps: HashMap<String, usize> = HashMap::new();
     let mut told: BTreeMap<&str, usize> = BTreeMap::new();
     let mut skipped = 0;
-    for line in BufReader::new(File::open(path)?).lines() {
+    for line in BufReader::new(File::open(&asked.file)?).lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(line) = serde_json::from_str::<Value>(&line) else {
+        let Ok(mut line) = serde_json::from_str::<Value>(&line) else {
             skipped += 1;
             continue;
         };
+        let at = line.as_object_mut().and_then(|line| line.remove("at"));
+        if let Some(at) = at.and_then(|at| at.as_u64()) {
+            now.store(at, Ordering::SeqCst);
+        }
         let moments = match line.get("moment") {
             Some(_) => vec![read(line)?],
             None => transcript.read(&line),
@@ -69,6 +130,14 @@ pub fn run(path: &Path, hints: Hints) -> Result<()> {
                     text.unwrap_or_default().replace('\n', "\n  ")
                 );
             }
+            // Here the agent waits for the second one, which it doesn't do in real life.
+            if let (Some(plan), Some(settings)) = (&plan, settings) {
+                for errand in [Errand::Write, Errand::Speak] {
+                    while let Some(question) = store.next_look(plan, errand)? {
+                        watch::ask(&mut store, settings, &question)?;
+                    }
+                }
+            }
         }
     }
     let all: usize = steps.values().sum();
@@ -81,10 +150,20 @@ pub fn run(path: &Path, hints: Hints) -> Result<()> {
     }
     let sum: usize = told.values().sum();
     println!("one hint in {:.0} steps", all as f64 / sum.max(1) as f64);
+    if plan.is_some() {
+        let looks = store.looks(usize::MAX)?;
+        let spent = looks.iter().map(|look| look.spent).sum();
+        println!(
+            "the second agent looked {} times for {}",
+            looks.len(),
+            dollars(spent)
+        );
+    }
     Ok(())
 }
 
-fn read(mut line: Value) -> Result<(Moment, Input)> {
+/// A line of `alwaysmem agent` with the moment in `moment`.
+pub fn read(mut line: Value) -> Result<(Moment, Input)> {
     let moment = line
         .as_object_mut()
         .and_then(|fields| fields.remove("moment"));

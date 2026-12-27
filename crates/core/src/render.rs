@@ -184,9 +184,13 @@ fn write_note(text: &mut String, note: &Note) {
         Author::User => "kullanıcı",
         Author::Agent => "ajan",
         Author::Tool => "araç",
+        Author::Watcher => "bellek ajanı",
         Author::Code => "alwaysMem",
     };
     let _ = write!(text, "\n- Yazan: {by}\n");
+    if note.outside {
+        text.push_str("- **Dışarıdan, doğrulanmadı:** bunu bir web sayfası, e-posta veya başka bir araç söylüyor\n");
+    }
     match (&note.reason, note.kind) {
         (Some(reason), _) => {
             let _ = writeln!(text, "- Neden: {reason}");

@@ -11,10 +11,11 @@ use crate::event::{Body, Envelope, Kind, Ref};
 use crate::ontology::LinkKind;
 use crate::reflex::{self, Act};
 use crate::search::{fold, wanted};
+use crate::speak::PREFERENCES;
 use crate::store::{Store, floor};
 use crate::view::{self, link};
 use crate::{Scope, clock};
-use crate::{notes, obligations, people};
+use crate::{notes, obligations, origin, people};
 
 /// More text than this of one step isn't searched.
 const MOST_SEARCHED: usize = 64 * 1024;
@@ -50,9 +51,16 @@ pub struct Step {
     /// It does nothing outside of the project, and if it writes nothing, nothing at all.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub harmless: bool,
+    /// Whether somebody else wrote what came out of it, such as a web page or a mail. If nobody says, the name of the tool
+    /// decides.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outside: Option<bool>,
     /// The job is one of somebody else, so its key isn't told again.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub is_foreign: bool,
+    /// The key wasn't given. The input looks like the one that does the job.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_guess: bool,
 }
 
 /// A step as it is told again.
@@ -71,11 +79,19 @@ pub struct Recorded {
     pub agent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
+    /// Who of the group has written.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub speaker: Option<String>,
     #[serde(flatten)]
     pub step: Step,
 }
 
 impl Recorded {
+    /// Whether somebody else wrote what came out of it.
+    pub(crate) fn is_outside(&self) -> bool {
+        origin::is_outside(self.kind, &self.step)
+    }
+
     /// One line of at most about `room` characters.
     pub fn line(&self, room: usize) -> String {
         let step = &self.step;
@@ -84,12 +100,18 @@ impl Recorded {
             parts.push(format!("{tool}: {}", brief(&step.input, room / 2)));
         }
         if let Some(text) = &step.text {
-            parts.push(cut(text, room / 2));
+            let by = self.speaker.iter().map(|speaker| format!("{speaker}: "));
+            parts.push(by.collect::<String>() + &cut(text, room / 2));
         }
         if self.kind == Kind::After {
             let output = brief(&step.output, room / 2);
             if !output.is_empty() {
-                parts.push(format!("→ {output}"));
+                let from = if self.is_outside() {
+                    "(from outside) "
+                } else {
+                    ""
+                };
+                parts.push(format!("→ {from}{output}"));
             }
         }
         let how = match (self.kind, self.ok) {
@@ -110,11 +132,28 @@ impl Recorded {
     }
 }
 
-/// The texts in a value, on one line.
+/// What is in a value, on one line. If there are several fields, with their names, or else nobody knows what a number
+/// stands for.
 pub(crate) fn brief(value: &Value, room: usize) -> String {
-    let mut texts = Vec::new();
-    collect(value, &mut |text| texts.push(text.to_owned()));
-    cut(&texts.join(" "), room)
+    cut(&plain(value), room)
+}
+
+fn plain(value: &Value) -> String {
+    let texts: Vec<String> = match value {
+        Value::String(text) => return text.clone(),
+        Value::Number(number) => return number.to_string(),
+        Value::Bool(true) => return "true".to_owned(),
+        Value::Null | Value::Bool(false) => return String::new(),
+        Value::Array(values) => values.iter().map(plain).collect(),
+        Value::Object(fields) if fields.len() == 1 => fields.values().map(plain).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (name, plain(value)))
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(name, text)| format!("{name}: {text}"))
+            .collect(),
+    };
+    texts.join(" ")
 }
 
 /// Keeps the start and the end, since errors tend to be at the end.
@@ -164,6 +203,10 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
         // Whatever the agent saw before may be gone from its context.
         db.prepare_cached("DELETE FROM shown WHERE run = ?1")?
             .execute([&run])?;
+        if body.data[PREFERENCES] == true {
+            db.prepare_cached("INSERT INTO shown VALUES (?1, ?2, ?3)")?
+                .execute(params![run, PREFERENCES, event.id])?;
+        }
     }
     for what in &event.shown {
         db.prepare_cached("INSERT OR REPLACE INTO shown VALUES (?1, ?2, ?3)")?
@@ -223,7 +266,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
     }
 
     if let Some(key) = &step.key {
-        obligations::settle(db, event, &body.context, key, step.tool.as_deref())?;
+        obligations::settle(db, event, &body.context, key, &step)?;
     }
 
     // Where did the values in this input come from?
@@ -300,7 +343,7 @@ fn remember_value(db: &Connection, run: &str, value: &str, from: Option<u64>) ->
     Ok(())
 }
 
-fn file(project: Option<&str>, path: &str) -> String {
+pub(crate) fn file(project: Option<&str>, path: &str) -> String {
     match project {
         Some(project) if !path.starts_with('/') && project.starts_with('/') => {
             format!("file:{project}/{}", path.trim_start_matches("./"))
@@ -462,6 +505,7 @@ pub(crate) fn tell(
             session: body.context.session,
             agent: body.context.agent,
             person: body.context.person,
+            speaker: body.context.speaker,
             step,
         });
     }

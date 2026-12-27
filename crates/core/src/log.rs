@@ -94,6 +94,16 @@ impl Log {
         Ok(Some(header.log))
     }
 
+    /// The last file from this one on, and how long it is.
+    pub fn end(&self, from: u32) -> (u32, u64) {
+        let length = |number| fs::metadata(self.segment(number)).map(|file| file.len());
+        let mut end = (from, length(from).unwrap_or(0));
+        while let Ok(length) = length(end.0 + 1) {
+            end = (end.0 + 1, length);
+        }
+        end
+    }
+
     /// Whether the log goes at least this far.
     pub fn reaches(&self, position: Position) -> bool {
         fs::metadata(self.segment(position.segment)).map_or(position == Position::START, |file| {
@@ -271,6 +281,7 @@ mod tests {
                 held: vec![],
                 erased: vec![],
                 hint: None,
+                look: None,
                 version: "s-1".into(),
                 private: false,
                 content: None,

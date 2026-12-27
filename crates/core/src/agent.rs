@@ -4,15 +4,22 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::thread;
+use std::time::{Duration, Instant};
+
 use crate::clock::local;
+use crate::command;
 use crate::compile::{MOST_NOTES, show};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Draft, Kind, Ref};
-use crate::obligations::{self, Begin};
+use crate::obligations::{self, Begin, Guess};
 use crate::people::{self, Listener};
-use crate::reflex::{self, Act, Hint, Outcome};
-use crate::store::Store;
+use crate::reflex::{self, Act, Finding, Hint, Outcome};
+use crate::rules::{self, ASKED};
+use crate::speak::{self, PREFERENCES};
+use crate::store::{Store, Writer};
 use crate::trace::{self, Step};
+use crate::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moment {
@@ -32,8 +39,11 @@ pub struct Input {
     pub session: Option<String>,
     pub agent: Option<String>,
     /// Who the agent is talking with, if it talks with several people: a name or a number that stays the same. What it
-    /// learns from one of them is told to nobody else.
+    /// learns from one of them is told to nobody else. In a group it is the name of the group.
     pub person: Option<String>,
+    /// `message`: who of the group wrote it, by the name that `person` has when the agent talks with them alone. They
+    /// then also hear there what was said in the group. What they said alone is never told in the group.
+    pub speaker: Option<String>,
     /// `message`: what the user wrote. `end`: what the agent answered.
     pub text: Option<String>,
     pub tool: Option<String>,
@@ -44,6 +54,10 @@ pub struct Input {
     /// The step does nothing outside of the project, whatever it names, so it can't be a job. Reading or editing a
     /// file is like that.
     pub harmless: bool,
+    /// Whether somebody else wrote what came out of the step, or this message, such as a web page or a mail. What only
+    /// they say isn't taken for the word of the user. If you don't say, the name of the tool decides, and an unknown one
+    /// counts as outside.
+    pub outside: Option<bool>,
     pub input: Value,
     pub output: Value,
     /// Whether the step went well.
@@ -94,6 +108,7 @@ impl Store {
             session: input.session,
             agent: input.agent,
             person,
+            speaker: people::name(input.speaker),
         };
         let run = context.run_number();
         let mut step = Step {
@@ -108,7 +123,9 @@ impl Store {
             task: input.task,
             source: input.source,
             harmless: input.harmless,
+            outside: input.outside,
             is_foreign: false,
+            is_guess: false,
         };
         let mut answer = Answer {
             context: String::new(),
@@ -117,6 +134,9 @@ impl Store {
             hint: None,
             event: None,
         };
+        if moment == Moment::Before {
+            self.wait_for_word(&context, &step)?;
+        }
         let id = match moment {
             Moment::Wake => {
                 let told = if step.source.as_deref() == Some("compact") {
@@ -130,6 +150,9 @@ impl Store {
                 let mut draft = Draft::new(Kind::Wake, Author::Code).body(&context, &step);
                 draft.shown = packet.shown;
                 draft.held = packet.held;
+                if let (true, Some(body)) = (packet.has_preferences, &mut draft.body) {
+                    body.data[PREFERENCES] = true.into();
+                }
                 if let Some(told) = told {
                     answer.hint = Some(draft.telling(told));
                 }
@@ -153,7 +176,13 @@ impl Store {
                 let mut draft = Draft::new(Kind::Message, Author::User).body(&context, &step);
                 draft.shown = found.iter().map(|note| note.id).collect();
                 draft.held = held.iter().map(|note| note.id).collect();
-                self.write()?.append(draft)?.id
+                let mut writer = self.write()?;
+                let word = speak::finding(&writer, &context, None)?;
+                if let Some(told) = writer.tell(run, &context, word.into_iter().collect())? {
+                    answer.context = join(&answer.context, &told.text);
+                    answer.hint = Some(draft.telling(told));
+                }
+                writer.append(draft)?.id
             }
             Moment::Before => {
                 if step.tool.is_none() {
@@ -162,17 +191,24 @@ impl Store {
                     );
                 }
                 let mut writer = self.write()?;
+                let mut held = None;
                 let project = context.project.as_deref();
+                let mut doubt = None;
                 if let Some(key) = &step.key {
                     obligations::check_owner(writer.db(), key)?;
-                } else if !input.harmless
-                    && let Some((key, is_foreign)) =
-                        obligations::key_for(writer.db(), project, &step.input, writer.now())?
-                {
-                    step.key = Some(key);
-                    step.is_foreign = is_foreign;
+                } else {
+                    match guess(&writer, &context, &step)? {
+                        Guess::Nothing => {}
+                        Guess::Job { key, is_foreign } => {
+                            step.key = Some(key);
+                            step.is_foreign = is_foreign;
+                            step.is_guess = true;
+                        }
+                        Guess::Like(like) => doubt = rules::ask(&writer, run, like)?,
+                    }
                 }
                 let stopped = match &step.key {
+                    None if doubt.is_some() => doubt.as_ref().map(|(text, _)| text.clone()),
                     Some(key) => match obligations::check(&writer, project, key)? {
                         Begin::Go(key) => {
                             step.key = Some(key);
@@ -209,19 +245,45 @@ impl Store {
                     },
                     None => None,
                 };
-                let rules = match stopped {
+                let mut rules = match stopped {
                     Some(_) => None,
                     None => writer.remind(&context, &step)?,
                 };
+                let mut word = None;
+                if stopped.is_none() && rules.is_none() {
+                    let mut job = Draft::new(Kind::Before, Author::Agent).body(&context, &step);
+                    let job = command::reaches_out(&step).then(|| reflex::number_of(job.clean()));
+                    word = speak::finding(&writer, &context, job)?;
+                    let is_urgent = |finding: &mut Finding| {
+                        finding.said.as_ref().is_some_and(|said| said.is_urgent)
+                    };
+                    if let Some(urgent) = word.take_if(is_urgent) {
+                        // Told with the step, it would come too late.
+                        match writer.tell(run, &context, vec![urgent])? {
+                            Some(mut told) if !told.hint.held => {
+                                told.text.push_str(
+                                    "\nalwaysmem stopped this step once because of that. If the step is in line with it, \
+                                     run it again and it will go through.",
+                                );
+                                rules = Some(told);
+                            }
+                            kept => held = kept,
+                        }
+                    }
+                }
                 if stopped.is_some() || rules.is_some() {
                     // It never ran, so it can't settle the job.
                     step.key = None;
+                    step.is_guess = false;
                     step.text = stopped
                         .as_ref()
                         .map(|reason| format!("stopped: {reason}"))
                         .or(Some("stopped once, to repeat a rule".to_owned()));
                     let mut draft = Draft::new(Kind::After, Author::Code).body(&context, &step);
                     draft.ok = Some(false);
+                    if let (Some((_, asked)), Some(body)) = (doubt, &mut draft.body) {
+                        body.data[ASKED] = asked.into();
+                    }
                     answer.allow = false;
                     answer.reason = stopped;
                     if let Some(rules) = rules {
@@ -233,8 +295,13 @@ impl Store {
                 } else {
                     let mut draft = Draft::new(Kind::Before, Author::Agent).body(&context, &step);
                     let act = Act::of(draft.clean());
-                    let found = reflex::before_step(writer.db(), run, project, &act)?;
-                    if let Some(told) = writer.tell(run, &context, found)? {
+                    let mut found = reflex::before_step(writer.db(), run, project, &act)?;
+                    found.extend(word);
+                    let told = match held {
+                        Some(held) => Some(held),
+                        None => writer.tell(run, &context, found)?,
+                    };
+                    if let Some(told) = told {
                         answer.context = told.text.clone();
                         answer.hint = Some(draft.telling(told));
                     }
@@ -246,20 +313,20 @@ impl Store {
                 let started = trace::open_step(writer.db(), &context.run(), &step)?;
                 let (job, act) = started.map_or((None, None), |started| (started.job, started.act));
                 if let (Some(key), None) = (&job, &step.key) {
-                    let known =
-                        obligations::heard_job(writer.db(), context.project.as_deref(), key)?;
+                    let project = context.project.as_deref();
+                    let known = obligations::heard_job(writer.db(), project, key)?;
                     step.is_foreign = known.is_some_and(|job| job.is_foreign);
+                    step.is_guess = obligations::hangs_on_a_guess(writer.db(), project, key)?;
                 }
                 if step.is_foreign {
                     answer.context = "alwaysmem took this step for a job that somebody else asked for, and that \
                                       must not happen twice. If the step did something else, tell the owner of this \
                                       memory."
                         .to_owned();
-                } else if let (Some(key), None, Some(true)) = (&job, &step.key, input.ok) {
-                    // The command gave the job away, and that can be wrong.
+                } else if let (Some(key), true, Some(true)) = (&job, step.is_guess, input.ok) {
                     answer.context = format!(
                         "alwaysmem now holds the job with the key {key:?} as done, because of this step. If the step \
-                         did something else, tell the user, who can open it again with: alwaysmem job {key:?} not-done"
+                         did something else, finish the key as not_done, or the job will never be done."
                     );
                 }
                 step.key = job.or(step.key);
@@ -277,7 +344,8 @@ impl Store {
                     let data = draft.clean();
                     let act = Act::ended(data, act);
                     let outcome = Outcome::of(&act, data, input.ok);
-                    let found = reflex::after_step(writer.db(), run, &act, &outcome)?;
+                    let mut found = reflex::after_step(writer.db(), run, &act, &outcome)?;
+                    found.extend(speak::finding(&writer, &context, None)?);
                     if let Some(told) = writer.tell(run, &context, found)? {
                         answer.context = told.text.clone();
                         answer.hint = Some(draft.telling(told));
@@ -292,5 +360,58 @@ impl Store {
         };
         answer.event = Some(Ref::Event(id));
         Ok(answer)
+    }
+
+    /// Before work that others will notice, the second agent gets a moment to look at it.
+    fn wait_for_word(&mut self, context: &Context, step: &Step) -> Result<()> {
+        let Some(plan) = self.plan.clone() else {
+            return Ok(());
+        };
+        if !plan.speaks || plan.patience == 0 {
+            return Ok(());
+        }
+        let wanted = {
+            let mut writer = self.write()?;
+            let is_job = matches!(guess(&writer, context, step)?, Guess::Job { .. });
+            if !is_job && !command::reaches_out(step) {
+                return Ok(());
+            }
+            writer.want_look(&plan, context, step)?
+        };
+        let Some(wanted) = wanted else {
+            return Ok(());
+        };
+        let run = context.run_number();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(plan.patience) {
+            thread::sleep(Duration::from_millis(30));
+            if self.read(|db| watch::is_over(db, run, wanted))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// The job that a step does, if it doesn't say so itself.
+fn guess(writer: &Writer, context: &Context, step: &Step) -> Result<Guess> {
+    if step.harmless {
+        return Ok(Guess::Nothing);
+    }
+    // As it will be on the disk, since that is what it is compared with.
+    let number = || {
+        let mut draft = Draft::new(Kind::Before, Author::Agent).body(context, step);
+        reflex::number_of(draft.clean())
+    };
+    let project = context.project.as_deref();
+    obligations::guess(writer.db(), project, &step.input, number, writer.now())
+}
+
+/// One text after the other, if there is one already.
+fn join(first: &str, then: &str) -> String {
+    match (first.trim_end(), then) {
+        ("", then) => then.to_owned(),
+        (first, "") => first.to_owned(),
+        (first, then) => format!("{first}\n\n{then}"),
     }
 }

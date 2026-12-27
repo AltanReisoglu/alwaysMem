@@ -14,9 +14,11 @@ use crate::doubts::{doubts, mark};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Ref};
 use crate::notes::{self, Note};
+use crate::obligations::Lookalike;
 use crate::preferences::hash;
 use crate::redact;
-use crate::reflex::{Hint, Rule};
+use crate::reflex::{Hint, Rule, STEPS_BETWEEN, steps_since};
+use crate::speak::PREFERENCES;
 use crate::store::{Store, Writer};
 use crate::trace::Step;
 
@@ -83,17 +85,22 @@ fn read(preferences: &str) -> Vec<Preference> {
 
 /// Whether the step does what the pattern says. The pattern is a piece of a command, or of the name of a tool, or
 /// of the path of a file that the step writes.
+/// Whether a rule goes with writing to this file.
+pub(crate) fn fits_path(path: &str, when: &str) -> bool {
+    path.contains(when)
+}
+
 fn fits(step: &Step, when: &str) -> bool {
     step.tool.as_deref().is_some_and(|tool| tool.contains(when))
-        || step.writes.iter().any(|path| path.contains(when))
+        || step.writes.iter().any(|path| fits_path(path, when))
         || !step.harmless && command::does(&command::without_once(&step.input), when)
 }
 
 /// Whether the agent has heard it a short while ago.
-fn is_fresh(db: &Connection, run: i64, key: &str, now: u64) -> Result<bool> {
+pub(crate) fn is_fresh(db: &Connection, run: i64, key: &str, now: u64) -> Result<bool> {
     let told: Option<(u64, u64)> = db
         .prepare_cached(
-            "SELECT event, at FROM hinted JOIN event ON event.id = hinted.event WHERE run = ?1 AND key = ?2",
+            "SELECT event, at FROM hinted JOIN event ON event.id = hinted.event WHERE hinted.run = ?1 AND key = ?2",
         )?
         .query_row(params![run, key], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
@@ -155,6 +162,55 @@ impl Store {
     }
 }
 
+/// Whether the agent has only just got it, with its memory or with a message. Then there is no need to stop it.
+fn has_just_read(db: &Connection, context: &Context, rule: &Reminder) -> Result<bool> {
+    let what = match rule.note {
+        Some(note) => note.to_string(),
+        None => PREFERENCES.to_owned(),
+    };
+    let event: Option<u64> = db
+        .prepare_cached(
+            "SELECT event.id FROM shown JOIN event ON event.id = shown.event
+             WHERE shown.run = ?1 AND what = ?2 AND kind IN ('wake', 'message')",
+        )?
+        .query_row([context.run(), what], |row| row.get(0))
+        .optional()?;
+    match event {
+        Some(event) => Ok(steps_since(db, context.run_number(), event)? < STEPS_BETWEEN),
+        None => Ok(false),
+    }
+}
+
+/// Where the text of a stopped step keeps what the agent was asked about.
+pub(crate) const ASKED: &str = "asked_about";
+
+/// Stops a step once that looks like jobs which it may not be. Gives what to say, and what it is about.
+pub(crate) fn ask(
+    writer: &Writer,
+    run: i64,
+    like: Vec<Lookalike>,
+) -> Result<Option<(String, Vec<String>)>> {
+    let mut texts = Vec::new();
+    let mut asked = Vec::new();
+    for Lookalike { about, text } in like {
+        let key = format!("{}:{about}", Rule::Constraint.name());
+        if texts.len() < MOST_RULES && !is_fresh(writer.db(), run, &key, writer.now())? {
+            texts.push(text);
+            asked.push(key);
+        }
+    }
+    Ok((!texts.is_empty()).then(|| {
+        let text = format!(
+            "alwaysmem stopped this step once, because it looks like what does this:\n{}\nIf the step is something \
+             else, such as a look at how that went, run it again as it is. It will go through and count for none of \
+             them. What was done, or may have been, must not be done twice: find out, and finish its key as done or \
+             not_done. To do now what isn't due yet, `begin` its key first.",
+            texts.join("\n")
+        );
+        (text, asked)
+    }))
+}
+
 impl Writer<'_> {
     /// The rules that go with this step, if the agent has to hear them now.
     pub fn remind(&self, context: &Context, step: &Step) -> Result<Option<Told>> {
@@ -175,6 +231,7 @@ impl Writer<'_> {
         for mut rule in rules {
             rule.key = format!("{}:{}", Rule::Constraint.name(), rule.key);
             if due.len() < MOST_RULES
+                && !has_just_read(self.db(), context, &rule)?
                 && !is_fresh(self.db(), context.run_number(), &rule.key, self.now())?
             {
                 due.push(rule);
@@ -195,6 +252,7 @@ impl Writer<'_> {
                 times: 1,
                 about: due.iter().filter_map(|rule| rule.note).collect(),
                 held: false,
+                look: None,
             },
             keys: due.into_iter().map(|rule| rule.key).collect(),
         }))

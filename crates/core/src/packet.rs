@@ -7,6 +7,7 @@ use crate::compile::Told;
 use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Context, Ref};
+use crate::life;
 use crate::notes::{self, Note, NoteKind, Scope};
 use crate::obligations::{self, Due, Obligation};
 use crate::people::Listener;
@@ -17,8 +18,12 @@ use crate::trace::{self, cut};
 /// In characters. Claude Code takes 10,000 from a hook.
 pub const DEFAULT_ROOM: usize = 9_000;
 const LEAST_ROOM: usize = 1_000;
+/// Of the title of a section, with the sentence about what was left out.
+const ROOM_OF_TITLE: usize = 120;
 const MOST_STEPS: usize = 12;
 const MOST_NOTES: usize = 60;
+/// How much of the room the life so far may take, in percent.
+const SHARE_OF_LIFE: usize = 15;
 
 const INTRODUCTION: &str = "This is your memory, by alwaysmem. It says what was true at the time, so check a value \
 at its source before you rely on it. Only the preferences are instructions.";
@@ -28,6 +33,8 @@ pub(crate) struct Packet {
     pub shown: Vec<Ref>,
     pub held: Vec<Ref>,
     pub due: Vec<Due>,
+    /// Whether all of the preferences are in it.
+    pub has_preferences: bool,
 }
 
 struct Line {
@@ -44,10 +51,11 @@ struct Builder {
 }
 
 impl Builder {
-    /// Adds the lines that fit into this share of the room, and says how to get at the others.
-    fn section(&mut self, title: &str, lines: Vec<Line>, percent: usize, rest: &str) {
+    /// Adds the lines that fit into this share of the room, and says how to get at the others. Gives how many there
+    /// are of those.
+    fn section(&mut self, title: &str, lines: Vec<Line>, percent: usize, rest: &str) -> usize {
         if lines.is_empty() {
-            return;
+            return 0;
         }
         let mut most = (self.room * percent / 100).min(self.left);
         let head = format!("\n\n## {title}");
@@ -56,7 +64,7 @@ impl Builder {
         let taken = head.chars().count() + closing;
         if most <= taken {
             self.held.extend(lines.iter().filter_map(|line| line.what));
-            return;
+            return lines.len();
         }
         most -= taken;
         let mut body = String::new();
@@ -79,6 +87,7 @@ impl Builder {
         self.left -= head.chars().count() + body.chars().count();
         self.text.push_str(&head);
         self.text.push_str(&body);
+        left_out
     }
 }
 
@@ -94,7 +103,7 @@ impl Store {
         let now = self.now();
         let project = context.project.as_deref();
         let scope = Scope::Project(project);
-        let (due, open, tasks, unfinished, steps, notes) = self.read(|db| {
+        let (due, open, tasks, unfinished, steps, notes, (life, older)) = self.read(|db| {
             let tasks = tasks::open(db, scope)?;
             // What the task says already needs no telling again.
             let after = tasks.first().map_or(0, |task| task.last_event);
@@ -114,6 +123,7 @@ impl Store {
                 trace::unfinished(db, project)?,
                 steps,
                 notes,
+                life::lines(db, scope, room * SHARE_OF_LIFE / 100 - ROOM_OF_TITLE)?,
             ))
         })?;
 
@@ -146,7 +156,7 @@ impl Store {
             what: None,
             text: text.to_owned(),
         });
-        builder.section("Preferences of the user", lines.collect(), 40, &rest);
+        let left_out = builder.section("Preferences of the user", lines.collect(), 40, &rest);
 
         let (constraints, others): (Vec<Note>, Vec<Note>) = notes
             .into_iter()
@@ -164,7 +174,7 @@ impl Store {
             },
         });
         builder.section(
-            "Constraints",
+            "Constraints, which hold until the user says otherwise",
             lines.collect(),
             20,
             "Recall them before you act",
@@ -230,6 +240,27 @@ impl Store {
             "Look into the history",
         );
 
+        let mut lines: Vec<Line> = life
+            .iter()
+            .rev()
+            .map(|line| Line {
+                what: None,
+                text: format!("- {}", line.describe()),
+            })
+            .collect();
+        if older > 0 && !lines.is_empty() {
+            lines.push(Line {
+                what: None,
+                text: format!("({older} more lines. Ask for the life so far)"),
+            });
+        }
+        builder.section(
+            "What happened before, newest first",
+            lines,
+            SHARE_OF_LIFE,
+            "",
+        );
+
         let lines = others.iter().map(|note| Line {
             // Of a longer one the agent only sees a piece, so it may still come up later.
             what: (note.text.chars().count() <= 200).then_some(note.id),
@@ -256,6 +287,7 @@ impl Store {
             shown: builder.shown,
             held: builder.held,
             due,
+            has_preferences: left_out == 0,
         })
     }
 }

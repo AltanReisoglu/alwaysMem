@@ -1,8 +1,12 @@
 //! How things look at a terminal and to a model.
 
 use alwaysmem_core::{
-    Count, Due, Effect, Note, Obligation, Rule, STEPS_AFTER, StoredTask, clock, describe_task,
+    Count, Due, Effect, Found, Line, Looked, Note, Obligation, Opened, Rule, STEPS_AFTER,
+    StoredTask, clock, describe_task,
 };
+use serde_json::Value;
+
+use crate::watch::dollars;
 
 pub fn notes(notes: &[Note]) -> String {
     if notes.is_empty() {
@@ -32,6 +36,9 @@ pub fn notes(notes: &[Note]) -> String {
             let sources: Vec<String> = note.sources.iter().map(|id| id.to_string()).collect();
             text.push_str(&format!("\nsource: {}", sources.join(", ")));
         }
+        if note.outside {
+            text.push_str("\nfrom outside: the user hasn't confirmed it");
+        }
         for problem in &note.reports {
             text.push_str(&format!("\nreported as wrong: {problem}"));
         }
@@ -41,6 +48,100 @@ pub fn notes(notes: &[Note]) -> String {
         text
     };
     notes.iter().map(show_one).collect::<Vec<_>>().join("\n\n")
+}
+
+/// A look of the second agent, and what came of it.
+pub fn look(look: &Looked) -> String {
+    let model = look.model.as_deref().unwrap_or("a model");
+    let mut text = format!(
+        "{} {} {} {model} {}",
+        look.id,
+        clock::local(look.at),
+        look.why,
+        dollars(look.spent)
+    );
+    let came = &look.came;
+    let list = |name: &str| came[name].as_array().cloned().unwrap_or_default();
+    if let Some(problem) = &look.failed {
+        text.push_str(&format!("\n  failed: {problem}"));
+    } else if !look.is_over {
+        text.push_str("\n  isn't over yet");
+    }
+    if came["worth"] == true {
+        let about: Vec<String> = list("about")
+            .iter()
+            .filter_map(|what| what.as_str().map(str::to_owned))
+            .collect();
+        text.push_str(&format!("\n  worth a closer look: {}", about.join(", ")));
+    }
+    if let Some(said) = came["said"]["text"].as_str() {
+        text.push_str(&format!("\n  said: {said}"));
+    }
+    let wrote = list("wrote");
+    if !wrote.is_empty() {
+        let wrote: Vec<&str> = wrote.iter().filter_map(Value::as_str).collect();
+        text.push_str(&format!("\n  wrote: {}", wrote.join(", ")));
+    }
+    let mut dropped = |what: &Value, why: &Value| {
+        let (what, why) = (what.as_str().unwrap_or_default(), why.as_str());
+        text.push_str(&format!(
+            "\n  left out, since {}: {what}",
+            why.unwrap_or("it doesn't hold")
+        ));
+    };
+    if came["dropped"].is_string() {
+        dropped(&came["text"], &came["dropped"]);
+    }
+    for each in list("dropped") {
+        dropped(&each["text"], &each["why"]);
+    }
+    for each in list("kept") {
+        let part = |name: &str| each[name].as_str().unwrap_or_default().to_owned();
+        text.push_str(&format!(
+            "\n  not for everybody, since {}: {}",
+            part("why"),
+            part("text")
+        ));
+    }
+    text
+}
+
+/// The life so far. Whatever is left out is older than the lines of the same coarseness.
+pub fn life(lines: &[Line], left_out: usize) -> String {
+    let mut text: Vec<String> = lines.iter().map(|line| line.describe()).collect();
+    if left_out > 0 {
+        text.push(format!("({left_out} more lines had no room)"));
+    }
+    if text.is_empty() {
+        return "nothing yet. The second agent writes it while it reads along: alwaysmem watch on"
+            .to_owned();
+    }
+    text.join("\n")
+}
+
+pub fn opened(opened: &Opened) -> String {
+    let mut text = opened.line.describe();
+    for line in &opened.lines {
+        text.push_str(&format!("\n  {}", line.describe()));
+    }
+    for step in &opened.steps {
+        text.push_str(&format!("\n  {}", step.line(400)));
+    }
+    text
+}
+
+pub fn found(found: &[Found]) -> String {
+    let lines: Vec<String> = found
+        .iter()
+        .map(|each| match each.text.as_str() {
+            "" => format!("{} ({})", each.what, each.how),
+            text => format!("{} {text} ({})", each.what, each.how),
+        })
+        .collect();
+    match lines.is_empty() {
+        true => "nothing is written down about that".to_owned(),
+        false => lines.join("\n"),
+    }
 }
 
 fn only_for(person: &Option<String>) -> String {
