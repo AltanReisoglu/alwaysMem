@@ -989,3 +989,71 @@ fn writes_down_what_a_turn_has_shown() {
         "looked 0 times\n"
     );
 }
+
+#[test]
+fn gives_an_exam_to_whoever_writes() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    watch_with(
+        data,
+        project,
+        r##"case "$(cat)" in
+        *"# Question 1"*) echo '{"answers": [{"question": 1, "answer": "5433"}, {"question": 2, "answer": "5432"}]}';;
+        *) echo '{"notes": [{"text": "Testler 5433 portunda, anahtar gizli.", "kind": "fact", "sources": ["k-2"]}], "task": {}}';;
+        esac"##,
+    );
+    let runs = project.join("runs");
+    std::fs::create_dir(&runs).unwrap();
+    let line = |moment: &str, at: u64, text: &str| json!({"moment": moment, "at": 1_796_104_800_000 + at, "project": "p", "session": "s", "text": text});
+    let lines = [
+        line("wake", 0, ""),
+        line("message", 1, "Testleri 5433 portuna aldım, anahtar gizli"),
+        line("end", 2, "Tamam"),
+    ];
+    std::fs::write(
+        runs.join("a.jsonl"),
+        lines.map(|line| line.to_string() + "\n").concat(),
+    )
+    .unwrap();
+    let questions = json!([
+        {"kind": "state", "question": "Port kaç?", "answer": ["5433"], "not": ["5432"]},
+        {"kind": "detail", "question": "Eski port kaç?", "answer": ["5431"]},
+        {"kind": "noise", "question": "a secret", "not": ["anahtar gizli"]},
+    ]);
+    std::fs::write(runs.join("a.questions.json"), questions.to_string()).unwrap();
+    let kept = project.join("kept");
+    let exam = |most: &str| {
+        let (runs, kept) = (runs.to_str().unwrap(), kept.to_str().unwrap());
+        run(
+            data,
+            project,
+            &["exam", runs, "--keep", kept, "--most", most],
+        )
+    };
+    let error = exam("0.001").unwrap_err();
+    assert!(error.contains("is spent"), "{error}");
+    let report = exam("1").unwrap();
+    for expected in [
+        "| answers from | all | detail | state |",
+        "| search in the log | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
+        "| notes by small | 50% (1/2) | 0% (0/1) | 100% (1/1) |",
+        "small: 1 notes (1 fact) from 1 looks",
+        "1 of 1 things that it should have left out may be in there",
+        "- a, a secret: n-1 2026-12-01 fact: Testler 5433 portunda, anahtar gizli.",
+    ] {
+        assert!(report.contains(expected), "{expected}\n{report}");
+    }
+    let answers = std::fs::read_to_string(kept.join("answers.jsonl")).unwrap();
+    assert!(answers.lines().count() == 6 && answers.contains("Testler 5433 portunda"));
+    // What was answered is not asked again.
+    let again = exam("0.001").unwrap();
+    let table = |report: &str| report.split("\nspent").next().map(str::to_owned);
+    assert_eq!(table(&again), table(&report));
+
+    // The looks of any memory can be read later.
+    let log = run(&kept.join("memories/a-small"), project, &["watch", "log"]).unwrap();
+    assert!(
+        log.contains("end sh -c") && log.contains("wrote: n-1"),
+        "{log}"
+    );
+}

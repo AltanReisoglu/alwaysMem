@@ -127,7 +127,8 @@ fn different_steps_end_in_the_same_error() {
         "{heard}"
     );
     assert!(
-        heard.contains("Edit: a.py import yaml") && heard.contains("Bash: python -u a.py (failed)"),
+        heard.contains("Edit: path: a.py text: import yaml")
+            && heard.contains("Bash: python -u a.py (failed)"),
         "{heard}"
     );
 }

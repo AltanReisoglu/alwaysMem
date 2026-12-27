@@ -218,6 +218,21 @@ pub struct Spending {
     pub resting: Option<u64>,
 }
 
+/// A look that is over, or not yet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Looked {
+    pub id: Ref,
+    pub at: u64,
+    pub why: String,
+    pub is_over: bool,
+    pub model: Option<String>,
+    /// In millionths of a dollar.
+    pub spent: u64,
+    pub failed: Option<String>,
+    /// `said` or `wrote`, and `dropped` with the reasons.
+    pub came: Value,
+}
+
 impl Store {
     /// Notes that a model is about to be asked, if there is money left for it. `most` is what that can cost.
     pub fn begin_look(
@@ -229,7 +244,11 @@ impl Store {
         purse: &Purse,
     ) -> Result<Began> {
         let mut writer = self.write()?;
-        begin(&mut writer, context, why, model, most, purse, None, &[])
+        let reader = Reader {
+            name: model.to_owned(),
+            most,
+        };
+        begin(&mut writer, context, why, &reader, purse, None, json!({}))
     }
 
     /// Whether there is something to look at. `None` if not, or if no model may be asked now.
@@ -324,7 +343,10 @@ impl Store {
                     let (answer, read) = (&answered.data["answer"], read.unwrap_or_default());
                     match why.errand() {
                         Errand::Speak => speak::check(&store.write()?, answer, &read)?,
-                        Errand::Write => write::take_in(store, &context, answer, read)?,
+                        Errand::Write => {
+                            let after = asked.data["after"].as_u64().unwrap_or_default();
+                            write::take_in(store, &context, answer, read, after)?
+                        }
                     }
                 }
                 _ => json!({}),
@@ -393,6 +415,41 @@ impl Store {
         Ok(())
     }
 
+    /// The latest looks, the newest first.
+    pub fn looks(&mut self, limit: usize) -> Result<Vec<Looked>> {
+        let writer = self.write()?;
+        let mut statement = writer.db().prepare_cached(
+            "SELECT began, look.at, why, stage, model, spent, failed,
+             (SELECT content FROM event WHERE subject = 'k-' || began AND kind = 'look' ORDER BY id DESC LIMIT 1)
+             FROM look ORDER BY began DESC LIMIT ?1",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = statement.query_map([limit], |row| {
+            let looked = Looked {
+                id: Ref::Event(row.get(0)?),
+                at: row.get(1)?,
+                why: row.get(2)?,
+                is_over: row.get::<_, String>(3)? == Stage::Done.name(),
+                model: row.get(4)?,
+                spent: row.get(5)?,
+                failed: row.get(6)?,
+                came: Value::Null,
+            };
+            Ok((looked, row.get::<_, Option<String>>(7)?))
+        })?;
+        rows.map(|row| {
+            let (mut looked, content) = row?;
+            if looked.is_over
+                && looked.failed.is_none()
+                && let Some(body) = writer.store().body(content.as_deref())?
+            {
+                looked.came = body.data;
+            }
+            Ok(looked)
+        })
+        .collect()
+    }
+
     /// What the second agent has spent since midnight.
     pub fn spending(&mut self) -> Result<Spending> {
         let now = self.now();
@@ -426,30 +483,25 @@ pub(crate) fn body_of(writer: &Writer, event: Ref) -> Result<Option<Body>> {
     writer.store().body(content.as_deref())
 }
 
-/// Writes down that a model is about to be asked, if there is money for it. `read` is what it gets to see.
-#[expect(clippy::too_many_arguments)]
+/// Writes down that a model is about to be asked, if there is money for it. `read` in `data` is what it gets to see.
 pub(crate) fn begin(
     writer: &mut Writer,
     context: &Context,
     why: Why,
-    model: &str,
-    most: u64,
+    reader: &Reader,
     purse: &Purse,
     until: Option<u64>,
-    read: &[Ref],
+    mut data: Value,
 ) -> Result<Began> {
-    if let Some(kept) = kept_from(writer.db(), writer.now(), most, purse)? {
+    if let Some(kept) = kept_from(writer.db(), writer.now(), reader.most, purse)? {
         return Ok(kept);
     }
-    let mut data = json!({"model": model});
-    if !read.is_empty() {
-        data["read"] = json!(read);
-    }
+    data["model"] = reader.name.as_str().into();
     let mut draft = Draft::new(Kind::Look, Author::Code).body(context, &data);
     draft.look = Some(Look {
         stage: Stage::Began,
         why,
-        spent: most,
+        spent: reader.most,
         until,
     });
     Ok(Began::Go(Ref::Event(writer.append(draft)?.id)))

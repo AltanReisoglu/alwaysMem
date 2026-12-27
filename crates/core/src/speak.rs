@@ -326,11 +326,10 @@ pub(crate) fn question(
         writer,
         context,
         why,
-        &reader.name,
-        reader.most,
+        reader,
         &plan.purse,
         Some(until),
-        &material.read,
+        json!({"read": material.read}),
     )?;
     Ok(match began {
         Began::Go(began) => Asking::Go(Question {
@@ -404,7 +403,7 @@ pub(crate) fn check(writer: &Writer, answer: &Value, read: &[Ref]) -> Result<Val
 }
 
 /// The text of something in memory and its time, if whoever is listening may still hear it.
-fn source(writer: &Writer, what: Ref) -> Result<Option<(String, u64)>> {
+pub(crate) fn source(writer: &Writer, what: Ref) -> Result<Option<(String, u64)>> {
     let db = writer.db();
     if people::is_kept(db, what)? {
         return Ok(None);

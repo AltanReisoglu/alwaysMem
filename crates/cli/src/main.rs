@@ -1,5 +1,6 @@
 //! `alwaysmem`: memory that outlives a session, for people at a terminal and for any agent.
 
+mod exam;
 mod hook;
 mod mcp;
 mod model;
@@ -154,6 +155,9 @@ enum Command {
         /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
         file: PathBuf,
     },
+    /// See how much of recorded runs can still be answered from the notes that a model took. It asks models, and that
+    /// costs money
+    Exam(exam::Exam),
     /// Tell the memory about a moment in an agent's life. Takes JSON on standard input, and answers with JSON
     Agent { moment: MomentArgument },
     /// Run one of the tools for agents. Takes its input as JSON, here or on standard input, and answers with JSON
@@ -219,6 +223,11 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         }
     }
     let directory = arguments.dir;
+    if let Command::Exam(exam) = &arguments.command {
+        let directory = directory.map_or_else(default_directory, Ok)?;
+        exam::run(&watch::Settings::read(&directory)?, exam)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let open = || open(directory);
     // The hooks and `agent` answer even if the memory can't be opened.
     if matches!(arguments.command, Command::Hook) {
@@ -401,6 +410,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         Command::Hook
         | Command::Agent { .. }
         | Command::Replay { .. }
+        | Command::Exam(_)
         | Command::Tools
         | Command::Ontology => {
             unreachable!("they were handled above")

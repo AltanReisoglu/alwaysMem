@@ -2,8 +2,10 @@
 //! harm than one that leaves it out, and this is easy to check.
 
 use std::collections::HashSet;
+use std::sync::LazyLock;
 
 use jiff::civil::Date;
+use regex::{Captures, Regex};
 
 use crate::clock::day;
 use crate::search::fold;
@@ -30,6 +32,12 @@ const WORDS: &[(&str, &[&str])] = &[
     ("60", &["minute", "dakika", "hour", "saat"]),
 ];
 
+/// A large number in groups, such as 8,412,903 or 8.412.903.
+static GROUPS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(^|[^\d.,])(\d{1,3}(?:(?:,\d{3})+|(?:\.\d{3})+))($|[^\d.,]|[.,]\D|[.,]$)")
+        .expect("it is valid")
+});
+
 /// What the sources say.
 #[derive(Default)]
 pub(crate) struct Grounds {
@@ -47,6 +55,8 @@ impl Grounds {
     pub fn add(&mut self, text: &str, at: u64) {
         let text = fold(text);
         self.numbers.extend(numbers(&text));
+        let whole = GROUPS.captures_iter(&text).map(|found| digits(&found[2]));
+        self.numbers.extend(whole);
         for word in text.split(|c: char| !c.is_alphanumeric()) {
             let known = WORDS.iter().filter(|(_, words)| words.contains(&word));
             self.numbers
@@ -61,6 +71,14 @@ impl Grounds {
 
     /// The first exact thing in the text that no source says: a number, a date, a path or an address.
     pub fn missing(&self, text: &str) -> Option<String> {
+        // People write 8412903 and 8,412,903, and mean the same.
+        let text = GROUPS.replace_all(text, |found: &Captures| {
+            let whole = digits(&found[2]);
+            match self.numbers.contains(&whole) {
+                true => format!("{}{whole}{}", &found[1], &found[3]),
+                false => found[0].to_owned(),
+            }
+        });
         let ends = |c: char| c.is_whitespace() || "\"'`()[]{}<>,;|=’“”‘*".contains(c);
         text.split(ends)
             .map(|token| token.trim_matches(|c: char| ".:!?-#".contains(c)))
@@ -88,6 +106,10 @@ impl Grounds {
             || token.contains("://");
         !is_path && numbers(token).all(|number| self.numbers.contains(&number))
     }
+}
+
+fn digits(text: &str) -> String {
+    text.chars().filter(char::is_ascii_digit).collect()
 }
 
 /// Each run of digits, without zeros in front, so that `09:00` is found in `9:00`.
@@ -133,6 +155,18 @@ mod tests {
             ("v2.4 gerekiyor", "v2.4"),
         ] {
             assert_eq!(grounds.missing(wrong).as_deref(), Some(what), "{wrong}");
+        }
+
+        grounds.add("COPY 8412903, 4.200 lira, 10.20.4.170", 1_796_104_800_000);
+        for fine in [
+            "8.412.903 satır",
+            "8,412,903 rows, 4200 lira",
+            "(8,412,903).",
+        ] {
+            assert_eq!(grounds.missing(fine), None, "{fine}");
+        }
+        for wrong in ["8.412.904 satır", "20.417 lira"] {
+            assert!(grounds.missing(wrong).is_some(), "{wrong}");
         }
     }
 }

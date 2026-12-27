@@ -108,7 +108,7 @@ fn affinity(a: &str, b: &str) -> f64 {
 }
 
 /// The words of a text, lowercase and without Turkish accents, so `IŞIK`, `ışık` and `isik` are the same.
-pub(crate) fn words(text: &str) -> Vec<String> {
+pub fn words(text: &str) -> Vec<String> {
     fold(text)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())

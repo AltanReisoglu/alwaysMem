@@ -279,6 +279,19 @@ fn keeps_the_task_up_to_date() {
     assert_eq!(task.next, "Hedefi gözden geçir");
     assert_eq!(task.questions, ["Hangi sürüm?"]);
     assert_eq!(task.closed, None, "it isn't the only one who works with it");
+
+    // It repeats itself, and once names no step for it.
+    message(store, "Sırada ne var?");
+    let ran = step(store, "make mobile", "ok", true);
+    end(store, "Bitti.");
+    let question = next(store).unwrap();
+    let task = json!({"id": id, "done": [item("giriş sayfası: taşındı.", "done", ran)], "tried": [
+        {"what": "Mobil hedefi elle yazmak", "why": "Olmadı", "source": failed},
+        {"what": "`make mobile`", "why": "Hedef yoktu", "source": ran},
+    ]});
+    hear(store, &question, &json!({"notes": [], "task": task}));
+    let task = store.task(id).unwrap().task;
+    assert_eq!((task.items.len(), task.tried.len()), (2, 1), "{task:?}");
 }
 
 #[test]

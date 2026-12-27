@@ -110,11 +110,28 @@ impl Recorded {
     }
 }
 
-/// The texts in a value, on one line.
+/// What is in a value, on one line. If there are several fields, with their names, or else nobody knows what a number
+/// stands for.
 pub(crate) fn brief(value: &Value, room: usize) -> String {
-    let mut texts = Vec::new();
-    collect(value, &mut |text| texts.push(text.to_owned()));
-    cut(&texts.join(" "), room)
+    cut(&plain(value), room)
+}
+
+fn plain(value: &Value) -> String {
+    let texts: Vec<String> = match value {
+        Value::String(text) => return text.clone(),
+        Value::Number(number) => return number.to_string(),
+        Value::Bool(true) => return "true".to_owned(),
+        Value::Null | Value::Bool(false) => return String::new(),
+        Value::Array(values) => values.iter().map(plain).collect(),
+        Value::Object(fields) if fields.len() == 1 => fields.values().map(plain).collect(),
+        Value::Object(fields) => fields
+            .iter()
+            .map(|(name, value)| (name, plain(value)))
+            .filter(|(_, text)| !text.is_empty())
+            .map(|(name, text)| format!("{name}: {text}"))
+            .collect(),
+    };
+    texts.join(" ")
 }
 
 /// Keeps the start and the end, since errors tend to be at the end.

@@ -1,8 +1,12 @@
 //! How things look at a terminal and to a model.
 
 use alwaysmem_core::{
-    Count, Due, Effect, Note, Obligation, Rule, STEPS_AFTER, StoredTask, clock, describe_task,
+    Count, Due, Effect, Looked, Note, Obligation, Rule, STEPS_AFTER, StoredTask, clock,
+    describe_task,
 };
+use serde_json::Value;
+
+use crate::watch::dollars;
 
 pub fn notes(notes: &[Note]) -> String {
     if notes.is_empty() {
@@ -41,6 +45,47 @@ pub fn notes(notes: &[Note]) -> String {
         text
     };
     notes.iter().map(show_one).collect::<Vec<_>>().join("\n\n")
+}
+
+/// A look of the second agent, and what came of it.
+pub fn look(look: &Looked) -> String {
+    let model = look.model.as_deref().unwrap_or("a model");
+    let mut text = format!(
+        "{} {} {} {model} {}",
+        look.id,
+        clock::local(look.at),
+        look.why,
+        dollars(look.spent)
+    );
+    let came = &look.came;
+    let list = |name: &str| came[name].as_array().cloned().unwrap_or_default();
+    if let Some(problem) = &look.failed {
+        text.push_str(&format!("\n  failed: {problem}"));
+    } else if !look.is_over {
+        text.push_str("\n  isn't over yet");
+    }
+    if let Some(said) = came["said"]["text"].as_str() {
+        text.push_str(&format!("\n  said: {said}"));
+    }
+    let wrote = list("wrote");
+    if !wrote.is_empty() {
+        let wrote: Vec<&str> = wrote.iter().filter_map(Value::as_str).collect();
+        text.push_str(&format!("\n  wrote: {}", wrote.join(", ")));
+    }
+    let mut dropped = |what: &Value, why: &Value| {
+        let (what, why) = (what.as_str().unwrap_or_default(), why.as_str());
+        text.push_str(&format!(
+            "\n  left out, since {}: {what}",
+            why.unwrap_or("it doesn't hold")
+        ));
+    };
+    if came["dropped"].is_string() {
+        dropped(&came["text"], &came["dropped"]);
+    }
+    for each in list("dropped") {
+        dropped(&each["text"], &each["why"]);
+    }
+    text
 }
 
 fn only_for(person: &Option<String>) -> String {

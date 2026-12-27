@@ -48,9 +48,11 @@ pub use packet::{DEFAULT_ROOM, describe_task};
 pub use people::Listener;
 pub use reflex::{Hint, Rule};
 pub use rules::Preference;
+pub use search::words as folded_words;
 pub use store::{MEMORY_VERSION, Store};
 pub use tasks::{Attempt, Closed, Item, Outcome, Status, StoredTask, Task, TaskChange};
 pub use trace::{Recorded, Step};
 pub use watch::{
-    Began, Errand, Look, Plan, Problem, Purse, Question, Reader, Spending, Stage, Strength, Why,
+    Began, Errand, Look, Looked, Plan, Problem, Purse, Question, Reader, Spending, Stage, Strength,
+    Why,
 };

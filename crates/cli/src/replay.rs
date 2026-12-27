@@ -15,7 +15,13 @@ use crate::Result;
 use crate::hook::tool_step;
 
 /// A memory that is gone when this ends.
-struct Passing(PathBuf);
+pub struct Passing(pub PathBuf);
+
+impl Passing {
+    pub fn new(name: &str) -> Passing {
+        Passing(env::temp_dir().join(format!("alwaysmem-{name}-{}", process::id())))
+    }
+}
 
 impl Drop for Passing {
     fn drop(&mut self) {
@@ -24,7 +30,7 @@ impl Drop for Passing {
 }
 
 pub fn run(path: &Path, hints: Hints) -> Result<()> {
-    let folder = Passing(env::temp_dir().join(format!("alwaysmem-replay-{}", process::id())));
+    let folder = Passing::new("replay");
     let mut store = Store::open(&folder.0)?;
     store.set_hints(Hints {
         hide_one_in: 0,
@@ -84,7 +90,8 @@ pub fn run(path: &Path, hints: Hints) -> Result<()> {
     Ok(())
 }
 
-fn read(mut line: Value) -> Result<(Moment, Input)> {
+/// A line of `alwaysmem agent` with the moment in `moment`.
+pub fn read(mut line: Value) -> Result<(Moment, Input)> {
     let moment = line
         .as_object_mut()
         .and_then(|fields| fields.remove("moment"));

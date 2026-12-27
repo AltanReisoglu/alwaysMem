@@ -17,7 +17,7 @@ use crate::notes::{self, Added, NewNote, NoteKind, Proposal, Scope};
 use crate::ontology::LinkKind;
 use crate::people;
 use crate::search::{one_line, wanted};
-use crate::speak::{Material, note_line};
+use crate::speak::{Material, note_line, source};
 use crate::store::{Store, Writer};
 use crate::tasks::{self, Attempt, Closed, Item, Outcome, Status, StoredTask, TaskChange};
 use crate::trace::{Recorded, brief, cut, repeats};
@@ -50,18 +50,21 @@ with what is worth keeping. You don't talk to anybody and you do no other work.
 Notes. Write one for each thing that somebody will need later and can't easily find out again:
 - what the user wants, prefers, decided or ruled out, and why
 - facts about the project, the people, dates, names, addresses, numbers and settings
+- what will happen and when: appointments, visits, deadlines, promises
 - what was found out with effort: the reason of an error, what works and what doesn't
 Each note is one claim that makes sense on its own to a reader who knows nothing of this conversation. Name who or \
 what it is about: not \"she prefers it\" but \"Ayşe prefers mornings\". Say who said or decided it when that matters. \
-Give dates as 2026-12-27 instead of \"tomorrow\", and say since when something holds if it has changed. Copy numbers, \
-names, paths and commands exactly, and keep every detail that somebody could ask for. Write in the language that the \
-user writes in.
+Give dates as 2026-12-27 instead of \"tomorrow\". Copy numbers, names, paths and commands exactly, and keep every \
+detail that somebody could ask for. If something has changed, write down all of what holds now. The day is saved with \
+the note, so don't write \"as of\". Don't name ids such as k-12 in the text. Leave out how you came to it, and what \
+goes without saying. Write in the language that the user writes in.
 
 Don't write:
-- what the agent did step by step, or that something went well: that is in the log
+- what the agent did step by step, that something went well, or the outcome of a single run: that is in the log
+- files that were only made to try something out
 - what anybody sees in the code or the files at once
 - guesses, plans that were dropped, or small talk
-- passwords, keys and tokens
+- passwords, keys and tokens, unless the user asks to remember them
 - anything that the user asked not to keep
 - what the memory below says already
 
@@ -95,8 +98,8 @@ fn schema() -> Value {
         "notes": list(json!({
             "text": text,
             "kind": one_of(&["fact", "decision", "constraint"]),
-            "reason": text,
-            "condition": {"type": "string", "description": "When or where it holds, if not always"},
+            "reason": {"type": "string", "description": "The reason that somebody gave. Empty if nobody did"},
+            "condition": {"type": "string", "description": "Empty, unless it only holds at some times or places"},
             "sources": texts,
             "links": list(json!({
                 "link": one_of(&["supersedes", "contradicts", "depends_on", "affects"]),
@@ -313,7 +316,9 @@ fn material(
         "Memory: notes that may have to do with it",
         known.iter().map(note_line).collect(),
     );
-    let lines = before.iter().map(|step| (None, step.line(400)));
+    let lines = before
+        .iter()
+        .map(|step| (Some(step.id), format!("[{}] {}", step.id, step.line(400))));
     material.section(
         "Earlier steps, which were read already and are only here to make sense of the new ones",
         lines.collect(),
@@ -342,11 +347,10 @@ pub(crate) fn question(
         writer,
         context,
         why,
-        &reader.name,
-        reader.most,
+        reader,
         &plan.purse,
         Some(until),
-        &material.read,
+        json!({"read": material.read, "after": after}),
     )?;
     Ok(match began {
         Began::Go(began) => Asking::Go(Question {
@@ -360,23 +364,55 @@ pub(crate) fn question(
     })
 }
 
-/// What the model got to see, with the texts of the steps.
+/// What the model got to see.
 struct Seen {
     read: Vec<Ref>,
     steps: BTreeMap<Ref, Recorded>,
+    /// The first step that is new.
+    first: Option<Ref>,
+    /// Everything in there, with its time.
+    texts: BTreeMap<Ref, (String, u64)>,
 }
 
 impl Seen {
-    fn text(&self, what: Ref) -> Option<(String, u64)> {
-        let step = self.steps.get(&what)?;
-        let parts = [
-            step.step.text.clone().unwrap_or_default(),
-            brief(&step.step.input, usize::MAX),
-            brief(&step.step.output, usize::MAX),
-            step.step.reads.join("\n"),
-            step.step.writes.join("\n"),
-        ];
-        Some((parts.join("\n"), step.at))
+    fn new(store: &mut Store, read: Vec<Ref>, after: u64) -> Result<Seen> {
+        let numbers: Vec<u64> = read
+            .iter()
+            .filter_map(|what| match what {
+                Ref::Event(number) => Some(*number),
+                _ => None,
+            })
+            .collect();
+        let steps = store.recorded(&numbers, usize::MAX)?;
+        let mut texts = BTreeMap::new();
+        for step in &steps {
+            let parts = [
+                // The model also gets to see these two.
+                step.id.to_string(),
+                local(step.at),
+                step.step.text.clone().unwrap_or_default(),
+                brief(&step.step.input, usize::MAX),
+                brief(&step.step.output, usize::MAX),
+                step.step.reads.join("\n"),
+                step.step.writes.join("\n"),
+            ];
+            texts.insert(step.id, (parts.join("\n"), step.at));
+        }
+        let writer = store.write()?;
+        for what in read.iter().filter(|what| !matches!(what, Ref::Event(_))) {
+            if let Some((text, at)) = source(&writer, *what)? {
+                texts.insert(*what, (format!("{what} {} {text}", local(at)), at));
+            }
+        }
+        Ok(Seen {
+            read,
+            first: steps
+                .iter()
+                .map(|step| step.id)
+                .find(|id| *id > Ref::Event(after)),
+            steps: steps.into_iter().map(|step| (step.id, step)).collect(),
+            texts,
+        })
     }
 
     fn step(&self, name: &str) -> Option<Ref> {
@@ -384,27 +420,34 @@ impl Seen {
         self.steps.contains_key(&what).then_some(what)
     }
 
-    /// The sources of a text. If they don't say all that is exact in it, those that do are added.
+    fn new_step(&self, name: &str) -> Option<Ref> {
+        self.step(name)
+            .filter(|step| self.first.is_some_and(|first| *step >= first))
+    }
+
+    /// The steps that a text rests on. If they don't say all that is exact in it, those that do are added.
     /// Fails with what nobody has said.
-    fn sources(&self, text: &str, mut sources: Vec<Ref>) -> std::result::Result<Vec<Ref>, String> {
+    fn sources(&self, text: &str, steps: Vec<Ref>) -> std::result::Result<Vec<Ref>, String> {
+        // Notes and tasks can say a part of it too, but they aren't sources.
+        let mut sources = steps;
         loop {
             let mut grounds = Grounds::new();
-            for (text, at) in sources.iter().filter_map(|source| self.text(*source)) {
-                grounds.add(&text, at);
+            for (text, at) in sources.iter().filter_map(|source| self.texts.get(source)) {
+                grounds.add(text, *at);
             }
             let Some(missing) = grounds.missing(text) else {
+                sources.retain(|source| matches!(source, Ref::Event(_)));
                 return Ok(sources);
             };
-            // The latest one that says it.
             let says = |what: &&Ref| {
-                let Some((text, at)) = self.text(**what) else {
-                    return false;
-                };
                 let mut grounds = Grounds::new();
-                grounds.add(&text, at);
+                let (text, at) = &self.texts[*what];
+                grounds.add(text, *at);
                 !sources.contains(what) && grounds.missing(&missing).is_none()
             };
-            match self.steps.keys().rev().find(says) {
+            // The latest step that says it, or else whatever does.
+            let steps = self.steps.keys().rev();
+            match steps.chain(self.texts.keys()).find(says) {
                 Some(other) if sources.len() < 8 => sources.push(*other),
                 _ => return Err(missing),
             }
@@ -419,20 +462,10 @@ pub(crate) fn take_in(
     context: &Context,
     answer: &Value,
     read: Vec<Ref>,
+    after: u64,
 ) -> Result<Value> {
     let answer: Answer = serde_json::from_value(answer.clone()).unwrap_or_default();
-    let numbers: Vec<u64> = read
-        .iter()
-        .filter_map(|what| match what {
-            Ref::Event(number) => Some(*number),
-            _ => None,
-        })
-        .collect();
-    let steps = store.recorded(&numbers, usize::MAX)?;
-    let seen = Seen {
-        read,
-        steps: steps.into_iter().map(|step| (step.id, step)).collect(),
-    };
+    let seen = Seen::new(store, read, after)?;
     let mut wrote: Vec<Ref> = Vec::new();
     let mut dropped: Vec<Value> = Vec::new();
     for note in answer.notes.into_iter().take(MOST_NEW) {
@@ -574,23 +607,25 @@ fn is_known_file(writer: &Writer, context: &Context, path: &str) -> Result<bool>
         .query_row([name], |row| row.get(0))?)
 }
 
-/// A note that says the same in nearly the same words, and with the same numbers.
-fn same_note(writer: &Writer, context: &Context, text: &str) -> Result<Option<Ref>> {
-    let words = wanted(text);
+/// Whether two texts say the same in nearly the same words, and with the same numbers.
+fn is_same(one: &str, other: &str) -> bool {
+    let (one, other) = (wanted(one), wanted(other));
     let numbers = |words: &BTreeSet<String>| -> BTreeSet<String> {
         let has_digit = |word: &&String| word.contains(|c: char| c.is_ascii_digit());
         words.iter().filter(has_digit).cloned().collect()
     };
+    let shared = one.intersection(&other).count();
+    let all = one.union(&other).count();
+    shared as f64 >= SAME * all as f64 && numbers(&one) == numbers(&other)
+}
+
+fn same_note(writer: &Writer, context: &Context, text: &str) -> Result<Option<Ref>> {
     let scope = Scope::Project(context.project.as_deref());
-    for note in notes::search_notes(writer.db(), text, scope, 5)? {
-        let others = wanted(&note.text);
-        let shared = words.intersection(&others).count();
-        let all = words.union(&others).count();
-        if shared as f64 >= SAME * all as f64 && numbers(&words) == numbers(&others) {
-            return Ok(Some(note.id));
-        }
-    }
-    Ok(None)
+    let notes = notes::search_notes(writer.db(), text, scope, 5)?;
+    Ok(notes
+        .iter()
+        .find(|note| is_same(&note.text, text))
+        .map(|note| note.id))
 }
 
 /// Leaves out of a change what doesn't hold, and what is there already. `None` if nothing is left.
@@ -616,24 +651,15 @@ fn check_task(
         }
         _ => None,
     };
-    let first = seen.steps.keys().next().copied();
     let is_own = match &old {
         // Whoever does the work knows better where it stands.
-        Some(task) => !agent_changed(writer, task.id, first)?,
+        Some(task) => !agent_changed(writer, task.id, seen.first)?,
         None => true,
     };
-    let known = old
-        .as_ref()
-        .map(|task| packet::describe_task(task).join("\n"));
-    // The whole of what it has read counts here, and the task itself.
+    // The whole of what it has read counts here.
     let mut grounds = Grounds::new();
-    for what in seen.steps.keys() {
-        if let Some((text, at)) = seen.text(*what) {
-            grounds.add(&text, at);
-        }
-    }
-    if let (Some(known), Some(old)) = (&known, &old) {
-        grounds.add(known, old.updated_at);
+    for (text, at) in seen.texts.values() {
+        grounds.add(text, *at);
     }
     let hidden = notes::hidden_texts(writer.db())?;
     let mut holds = |text: &str| -> Option<String> {
@@ -664,34 +690,35 @@ fn check_task(
         .iter()
         .map(|(what, step)| (*what, step.kind == Kind::After && step.ok == Some(true)))
         .collect();
+    // What rests on no new step was there before, or never happened.
     for item in change.done {
-        let Some(what) = holds(&item.what) else {
+        let (Some(what), Some(source)) = (holds(&item.what), seen.new_step(&item.source)) else {
             continue;
         };
-        let source = seen.step(&item.source);
-        let shown = source.is_some_and(|source| is_ok[&source]);
+        let shown = is_ok[&source];
         let status = match item.status {
             Status::Verified if !shown => Status::Done,
             status => status,
         };
-        let known = before.items.iter().find(|item| item.what == what);
+        let known = before.items.iter().find(|item| is_same(&item.what, &what));
         if known.is_none_or(|known| known.status == Status::Assumed && status != Status::Assumed) {
             new.items.push(Item {
-                what,
+                what: known.map_or(what, |known| known.what.clone()),
                 status,
-                source,
+                source: Some(source),
             });
         }
     }
     for tried in change.tried {
         if let (Some(what), Some(why)) = (holds(&tried.what), holds(&tried.why))
-            && !before.tried.iter().any(|known| known.what == what)
+            && let Some(source) = seen.new_step(&tried.source)
+            && !before.tried.iter().any(|known| is_same(&known.what, &what))
         {
             new.tried.push(Attempt {
                 what,
                 why,
                 outcome: Outcome::Failed,
-                source: seen.step(&tried.source),
+                source: Some(source),
             });
         }
     }

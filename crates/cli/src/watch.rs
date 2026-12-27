@@ -20,8 +20,8 @@ use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::Result;
 use crate::model::{Model, millionths};
+use crate::{Result, show};
 
 /// The settings, in the folder of the memory.
 const FILE: &str = "watcher.json";
@@ -47,6 +47,11 @@ pub enum WatchCommand {
     Off,
     /// Show what it does and what it has spent today
     Status,
+    /// Show the latest looks and what came of them
+    Log {
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+    },
     /// Ask both models one small question, to see whether they answer and what that costs
     Check,
     /// Read what there is to read, here and now, and end
@@ -123,7 +128,7 @@ impl Default for Settings {
             patience_seconds: patience(),
             idle_minutes: idle_minutes(),
             small: Model::claude("claude-haiku-5-5", 0.02),
-            strong: Model::claude("claude-sonnet-5-6", 0.06),
+            strong: Model::claude("claude-sonnet-5-6", 0.1),
         }
     }
 }
@@ -162,11 +167,15 @@ impl Settings {
 
     /// What the store has to know, or `None` if the second agent is off.
     fn plan(&self) -> Option<Plan> {
+        self.on.then(|| self.plan_if_on())
+    }
+
+    pub fn plan_if_on(&self) -> Plan {
         let reader = |model: &Model| Reader {
             name: model.name(),
             most: model.most(),
         };
-        self.on.then(|| Plan {
+        Plan {
             since: self.since,
             purse: self.purse(),
             small: reader(&self.small),
@@ -178,10 +187,10 @@ impl Settings {
                 Writer::Strong => Strength::Strong,
             },
             patience: (self.patience_seconds.max(0.0) * 1000.0) as u64,
-        })
+        }
     }
 
-    fn model(&self, strength: Strength) -> &Model {
+    pub fn model(&self, strength: Strength) -> &Model {
         match strength {
             Strength::Small => &self.small,
             Strength::Strong => &self.strong,
@@ -260,6 +269,11 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
             println!("The second agent is off.");
         }
         WatchCommand::Status => show(store, &settings)?,
+        WatchCommand::Log { limit } => {
+            for look in store.looks(*limit)?.iter().rev() {
+                println!("{}", show::look(look));
+            }
+        }
         WatchCommand::Now => {
             if !settings.on {
                 return Err("the second agent is off. Turn it on with: alwaysmem watch on".into());
@@ -379,7 +393,7 @@ fn ask(store: &mut Store, settings: &Settings, question: &Question) -> Result<()
     Ok(())
 }
 
-fn dollars(millionths: u64) -> String {
+pub fn dollars(millionths: u64) -> String {
     format!("${:.4}", millionths as f64 / 1_000_000.0)
 }
 
