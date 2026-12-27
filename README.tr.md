@@ -83,7 +83,7 @@ alwaysmem: "rapor/2026-12" was done already, at 2026-12-27 21:33
 - [Dışarıdan geleni işaretler](docs/tr/notlar.md#dışarıdan-gelen-bilgi): yalnızca bir web sayfasının veya e-postanın söylediği şey, kural yerine geçemez.
 
 **Sırada: kendini geliştirme (RSI)**
-- Ajan hatalarından ders çıkaracak, ama bir ders ancak işe yaradığı sınanınca kullanılacak. Tasarımı [mimaride](mimari.md#rsi-kendini-geliştirme), kodu henüz yok.
+- Ajan hatalarından ders çıkaracak, ama bir ders ancak işe yaradığı sınanınca kullanılacak. Tasarımı hazır, kodu henüz yok.
 
 ## Hızlı başlangıç
 
@@ -153,8 +153,6 @@ flowchart LR
 - **Her notun kaynağı bellidir:** hangi adımdan çıktığı ve kimin yazdığı.
 - **Silmek gerçekten siler.** `alwaysmem erase` bir metni kayıttan ve bütün kopyalarından yok eder.
 
-Ayrıntısı ve kararların nedenleri [mimari.md](mimari.md) dosyasında.
-
 ## Ne kadar yarıyor
 
 Claude Code'a (Haiku) iki oturuma yayılan 8 görev verdik. İlk oturumda söylenen veya öğrenilen bir şey ikincisinde gerekiyordu.
@@ -169,12 +167,12 @@ Claude Code'a (Haiku) iki oturuma yayılan 8 görev verdik. İlk oturumda söyle
 
 **Bu sayılar küçük.** Görevleri biz yazdık, bellek gerektirsin diye seçtik ve her birini bir kez çalıştırdık.
 
-**Henüz geçemediğimiz bir rakip var:** iki ortaklı bir dükkânın yardımcısını canlandıran provalarda, kendi not dosyasını tutan ajan son provada 7 denetimin 7'sinden, alwaysMem'li ajan 4'ünden geçti. Kaybın çoğu kişileri ayrı tutmaktan geliyor. Bütün sonuçlar, kötüleri de içinde, [mimaride](mimari.md#2-aşamanın-ölçümleri).
+**Henüz geçemediğimiz bir rakip var:** iki ortaklı bir dükkânın yardımcısını canlandıran provalarda, kendi not dosyasını tutan ajan son provada 7 denetimin 7'sinden, alwaysMem'li ajan 4'ünden geçti. Kaybın çoğu kişileri ayrı tutmaktan geliyor.
 
 ## Durum
 
 - **Hazır:** olay kaydı, görevler, sözler, çift iş koruması, uyarılar, bellek ajanı, graf soruları, kişiler, Claude Code, Hermes, MCP ve HTTP bağlantıları.
-- **Sırada:** gerçek bir ajanla 7 günlük deneme, sonra [ders çıkarma ve kendini geliştirme](mimari.md#yapım-sırası).
+- **Sırada:** gerçek bir ajanla 7 günlük deneme, sonra ders çıkarma ve kendini geliştirme.
 
 Bilmeniz gereken sınırlar:
 
@@ -193,8 +191,6 @@ Bilmeniz gereken sınırlar:
 | [Notlar](docs/tr/notlar.md) | Terminal komutları, arama, dışarıdan gelen bilgi, graf soruları |
 | [Birden çok kişi](docs/tr/kisiler.md) | Kim neyi duyar, gruplar, herkese açık konular |
 | [Dosyalar ve gizlilik](docs/tr/dosyalar.md) | Neyin nerede durduğu, yedek, gerçekten silmek |
-| [Mimari](mimari.md) | Tasarım, kararlar, ölçümler, yapım sırası |
-| [Kaynak listesi](memories.md) | Ajan belleği üzerine okuduklarımız |
 
 ## Geliştirme
 

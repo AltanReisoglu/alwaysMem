@@ -83,7 +83,7 @@ alwaysmem: "report/2026-12" was done already, at 2026-12-27 21:43
 - [It marks what comes from outside](docs/notes.md#what-comes-from-outside): something that only a web page or a mail says can't become a rule.
 
 **Next: self-improvement (RSI)**
-- The agent will draw lessons from its mistakes, but a lesson will only be used once tests show that it helps. The design is [in the architecture](mimari.md#rsi-kendini-geliştirme) (in Turkish). There is no code for it yet.
+- The agent will draw lessons from its mistakes, but a lesson will only be used once tests show that it helps. It is designed, but there is no code for it yet.
 
 ## Quick start
 
@@ -153,8 +153,6 @@ flowchart LR
 - **Every note has a source:** the step it came from, and who wrote it.
 - **Deleting really deletes.** `alwaysmem erase` destroys a text in the log and in all its copies.
 
-The details, and the reasons for the decisions, are in [mimari.md](mimari.md) (in Turkish).
-
 ## Does it help
 
 We gave Claude Code (Haiku) 8 tasks that each stretched over two sessions. The second session needed something that was said or learned in the first.
@@ -169,12 +167,12 @@ We gave Claude Code (Haiku) 8 tasks that each stretched over two sessions. The s
 
 **These numbers are small.** We wrote the tasks ourselves, picked them because they need memory, and ran each one once.
 
-**There is a rival we haven't beaten yet:** in rehearsals that play the assistant of a shop with two owners, an agent that keeps its own file of notes passed 7 of 7 checks in the last one, and the agent with alwaysMem passed 4. Most of the loss comes from keeping people apart. All the results, the bad ones too, are [in the architecture](mimari.md#2-aşamanın-ölçümleri) (in Turkish).
+**There is a rival we haven't beaten yet:** in rehearsals that play the assistant of a shop with two owners, an agent that keeps its own file of notes passed 7 of 7 checks in the last one, and the agent with alwaysMem passed 4. Most of the loss comes from keeping people apart.
 
 ## Status
 
 - **Ready:** the event log, tasks, promises, protection against doing a job twice, hints, the memory agent, questions to the graph, several people, and the connections to Claude Code, Hermes, MCP and HTTP.
-- **Next:** a 7-day trial with a real agent, and then [lessons and self-improvement](mimari.md#yapım-sırası) (in Turkish).
+- **Next:** a 7-day trial with a real agent, and then lessons and self-improvement.
 
 Limits you should know:
 
@@ -193,8 +191,6 @@ Limits you should know:
 | [Notes](docs/notes.md) | Terminal commands, search, what comes from outside, questions to the graph |
 | [Several people](docs/people.md) | Who hears what, groups, topics that are open to everybody |
 | [Files and privacy](docs/files.md) | What is where, backups, deleting for real |
-| [Architecture](mimari.md) (in Turkish) | The design, the decisions, the measurements, what gets built when |
-| [Reading list](memories.md) (in Turkish) | What we read about memory for agents |
 
 ## Development
 
