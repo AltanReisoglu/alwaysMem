@@ -1,6 +1,8 @@
 //! How things look at a terminal and to a model.
 
-use alwaysmem_core::{Due, Note, Obligation, StoredTask, clock, describe_task};
+use alwaysmem_core::{
+    Count, Due, Effect, Note, Obligation, Rule, STEPS_AFTER, StoredTask, clock, describe_task,
+};
 
 pub fn notes(notes: &[Note]) -> String {
     if notes.is_empty() {
@@ -109,4 +111,48 @@ pub fn obligations(due_now: &[Due], open: &[Obligation]) -> String {
     } else {
         lines.join("\n")
     }
+}
+
+pub fn effects(effects: &[Effect]) -> String {
+    let (rules, counted): (Vec<_>, Vec<_>) = effects
+        .iter()
+        .partition(|effect| effect.rule == Rule::Constraint);
+    let mut lines = Vec::new();
+    if !counted.is_empty() {
+        let went_on = |count: &Count| {
+            format!(
+                "{:>6}   {:>3} of {:<4}",
+                count.all, count.went_on, count.followed
+            )
+        };
+        lines.push("rule             told   went on       hidden   went on".to_owned());
+        lines.extend(counted.iter().map(|effect| {
+            let (told, held) = (went_on(&effect.told), went_on(&effect.held));
+            format!("{:<14} {told}   {held}", effect.rule.name())
+                .trim_end()
+                .to_owned()
+        }));
+        lines.push(format!(
+            "It went on if the same happened again within {STEPS_AFTER} steps. By chance alone both sides differ, so \
+             compare them once there are some dozens on each."
+        ));
+    }
+    for effect in rules {
+        let count = effect.told;
+        let mut line = format!(
+            "Rules that go with a step stopped one: {} times.",
+            count.all
+        );
+        if count.followed > 0 {
+            line.push_str(&format!(
+                " After {} of {} the agent ran it again right away, and else it did something first.",
+                count.went_on, count.followed
+            ));
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("the memory hasn't spoken up yet".to_owned());
+    }
+    lines.join("\n")
 }

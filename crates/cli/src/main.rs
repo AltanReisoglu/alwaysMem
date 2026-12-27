@@ -140,6 +140,8 @@ enum Command {
     Status,
     /// Show the kinds of things and links that the memory knows
     Ontology,
+    /// Show how often the memory spoke up on its own, and what came of it
+    Hints,
     /// Show where the memory would have spoken up in a recorded run. It changes no memory
     Replay {
         /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
@@ -364,6 +366,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             return erase(&mut store, &request, yes);
         }
         Command::Status => show_status(&mut store)?,
+        Command::Hints => println!("{}", show::effects(&store.effects()?)),
         Command::Tool { name, input } => {
             let input = match input {
                 Some(input) => input,

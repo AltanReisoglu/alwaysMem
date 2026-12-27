@@ -71,7 +71,7 @@ impl Rule {
         }
     }
 
-    fn key(self, about: impl std::fmt::Display) -> String {
+    pub(crate) fn key(self, about: impl std::fmt::Display) -> String {
         format!("{}:{about}", self.name())
     }
 
@@ -444,17 +444,40 @@ fn missing(text: &str, programs: &[String]) -> Option<String> {
 
 /// Something that happened in this run.
 #[derive(Debug)]
-struct Past {
+pub(crate) struct Past {
     event: u64,
     kind: What,
-    step: i64,
-    ok: Option<bool>,
-    result: Option<i64>,
+    pub step: i64,
+    pub ok: Option<bool>,
+    pub result: Option<i64>,
     size: usize,
     /// The first ones.
-    errors: Vec<i64>,
+    pub errors: Vec<i64>,
     waits: bool,
-    changed: bool,
+    pub changed: bool,
+}
+
+/// The columns come in the order of the fields.
+pub(crate) fn read_past(row: &rusqlite::Row) -> rusqlite::Result<Past> {
+    let errors: String = row.get(6)?;
+    Ok(Past {
+        event: row.get(0)?,
+        kind: match row.get(1)? {
+            1 => What::Message,
+            2 => What::Cut,
+            _ => What::Step,
+        },
+        step: row.get(2)?,
+        ok: row.get(3)?,
+        result: row.get(4)?,
+        size: row.get(5)?,
+        errors: errors
+            .split(' ')
+            .filter_map(|number| number.parse().ok())
+            .collect(),
+        waits: row.get(7)?,
+        changed: row.get(8)?,
+    })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -472,27 +495,7 @@ fn past(db: &Connection, run: i64, most: usize) -> Result<Vec<Past>> {
         "SELECT event, kind, step, ok, result, size, errors, waits, changed FROM timeline
          WHERE run = ?1 ORDER BY event DESC LIMIT ?2",
     )?;
-    let rows = statement.query_map(params![run, most], |row| {
-        let errors: String = row.get(6)?;
-        Ok(Past {
-            event: row.get(0)?,
-            kind: match row.get(1)? {
-                1 => What::Message,
-                2 => What::Cut,
-                _ => What::Step,
-            },
-            step: row.get(2)?,
-            ok: row.get(3)?,
-            result: row.get(4)?,
-            size: row.get(5)?,
-            errors: errors
-                .split(' ')
-                .filter_map(|number| number.parse().ok())
-                .collect(),
-            waits: row.get(7)?,
-            changed: row.get(8)?,
-        })
-    })?;
+    let rows = statement.query_map(params![run, most], read_past)?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -780,10 +783,21 @@ pub(crate) fn apply(
     let project = body.context.project.as_deref();
     let data = &body.data;
     if let Some(hint) = &event.hint {
-        for key in data["hint_keys"].as_array().into_iter().flatten() {
+        let keys = data["hint_keys"].as_array().into_iter().flatten();
+        let keys: Vec<&str> = keys.filter_map(Value::as_str).collect();
+        for key in &keys {
             db.prepare_cached("INSERT OR REPLACE INTO hinted VALUES (?1, ?2, ?3, ?4)")?
-                .execute(params![run, key.as_str(), event.id, hint.times])?;
+                .execute(params![run, key, event.id, hint.times])?;
         }
+        db.prepare_cached("INSERT INTO hint VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+            .execute(params![
+                event.id,
+                run,
+                hint.rule.name(),
+                hint.held,
+                Act::ended(data, started.clone()).step,
+                keys.join(" "),
+            ])?;
     }
     let insert = "INSERT INTO timeline VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
     let plain = |kind: What, step: i64| -> Result<()> {

@@ -644,6 +644,11 @@ fn tells_claude_code_that_it_is_stuck() {
         context.contains("failed 4 times in the same way"),
         "{context}"
     );
+    let effects = run(data.path(), project.path(), &["hints"]).unwrap();
+    assert!(
+        effects.contains("same_step           1     0 of 0           0     0 of 0"),
+        "{effects}"
+    );
 }
 
 #[test]

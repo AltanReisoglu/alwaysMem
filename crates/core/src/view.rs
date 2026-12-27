@@ -15,7 +15,7 @@ use crate::log::Position;
 use crate::{notes, obligations, people, tasks, trace};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 5;
+const SCHEMA_VERSION: i64 = 6;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -50,6 +50,10 @@ CREATE TABLE missing (
 ) WITHOUT ROWID;
 CREATE TABLE woken (run INTEGER PRIMARY KEY, event INTEGER NOT NULL);
 CREATE TABLE hinted (run INTEGER, key TEXT, event INTEGER, times INTEGER, PRIMARY KEY (run, key)) WITHOUT ROWID;
+CREATE TABLE hint (
+    event INTEGER PRIMARY KEY, run INTEGER NOT NULL, rule TEXT NOT NULL, held INTEGER NOT NULL, step INTEGER NOT NULL,
+    keys TEXT NOT NULL
+);
 CREATE TABLE note (
     id INTEGER PRIMARY KEY, event INTEGER NOT NULL, state TEXT NOT NULL, project TEXT, private INTEGER NOT NULL,
     text TEXT NOT NULL, length INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,

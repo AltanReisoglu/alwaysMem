@@ -2,7 +2,7 @@
 
 mod common;
 
-use alwaysmem_core::{Hints, Moment, Ref, Rule, Scope};
+use alwaysmem_core::{Author, Count, Hints, Moment, NewNote, NoteKind, Ref, Rule, Scope};
 use common::*;
 use serde_json::{Value, json};
 
@@ -402,4 +402,79 @@ fn what_was_forgotten_isnt_said() {
             .iter()
             .all(|step| step.id != Ref::Event(3))
     );
+}
+
+#[test]
+fn what_came_of_the_hints() {
+    let mut it = Fixture::new();
+    assert_eq!(it.store.effects().unwrap(), []);
+    let count = |all, followed, went_on| Count {
+        all,
+        followed,
+        went_on,
+    };
+    // In one session the agent goes on as before, and in the other it does something else.
+    for session in ["a", "b"] {
+        let command = format!("curl localhost:5433/{session}");
+        it.run(session, &command, REFUSED, false);
+        let heard = it.run(session, &command, REFUSED, false);
+        assert!(heard.contains("failed 2 times"), "{heard}");
+    }
+    it.run("a", "ls", "a.rs", true);
+    it.run("a", "curl localhost:5433/a", REFUSED, false);
+    it.run("b", "systemctl start db", "started", true);
+    it.run("b", "curl localhost:5433/b", "hello", true);
+
+    // The third one is kept from the agent, and nothing comes after it.
+    it.store.set_hints(Hints {
+        hide_one_in: 1,
+        ..Hints::default()
+    });
+    it.run("c", "curl localhost:5433/c", REFUSED, false);
+    it.run("c", "curl localhost:5433/c", REFUSED, false);
+
+    let effects = it.store.effects().unwrap();
+    let find = |rule| effects.iter().find(|effect| effect.rule == rule).unwrap();
+    let same = find(Rule::SameStep);
+    assert_eq!((same.told, same.held), (count(2, 2, 1), count(1, 0, 0)));
+    // It is the same after the view was built again.
+    for end in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(it.path(&format!("view.sqlite{end}")));
+    }
+    assert_eq!(it.store.effects().unwrap(), effects);
+}
+
+#[test]
+fn whether_an_error_or_a_rule_changed_anything() {
+    let mut it = Fixture::new();
+    let error = "ValueError: no such port: 5433";
+    for command in ["./a.sh", "./b.sh", "./c.sh"] {
+        it.run("a", command, error, false);
+    }
+    it.run("a", "./d.sh", error, false);
+    let rule = NewNote {
+        kind: NoteKind::Constraint,
+        when: Some("git push".to_owned()),
+        ..note("Önce testleri çalıştır.")
+    };
+    it.store.add(&project(), Author::User, rule).unwrap();
+    for (session, first) in [("b", "cargo test"), ("c", "git push")] {
+        let push = json!({"session": session, "tool": "Bash", "input": {"command": "git push"}});
+        let answer = it.store.moment(Moment::Before, input(push)).unwrap();
+        assert!(!answer.allow);
+        it.pass(2_000);
+        it.run(session, first, "ok", true);
+    }
+    let effects = it.store.effects().unwrap();
+    let told = |rule| {
+        effects
+            .iter()
+            .find(|effect| effect.rule == rule)
+            .unwrap()
+            .told
+    };
+    let same = told(Rule::SameError);
+    assert_eq!((same.all, same.went_on), (1, 1));
+    let rule = told(Rule::Constraint);
+    assert_eq!((rule.all, rule.followed, rule.went_on), (2, 2, 1));
 }

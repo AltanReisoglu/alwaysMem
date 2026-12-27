@@ -8,6 +8,7 @@ mod command;
 mod compile;
 mod content;
 mod doubts;
+mod effect;
 mod erase;
 mod error;
 mod event;
@@ -31,6 +32,7 @@ mod view;
 
 pub use agent::{Answer, Input, Moment};
 pub use compile::Hints;
+pub use effect::{Count, Effect, STEPS_AFTER};
 pub use erase::{ErasePlan, EraseRequest};
 pub use error::{Error, Result};
 pub use event::{Author, Context, Kind, Ref};
