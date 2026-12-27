@@ -245,6 +245,13 @@ fn takes_no_word_for_it() {
             assert!(said, "{why}");
         }
     }
+
+    // What the agent does right now is no source, but it is there to be compared with.
+    step(store, "make test", "Error: no answer from port 5439", false);
+    let question = look(store);
+    let text = "Testler 5433 portunda çalışır, 5439 portunda değil.";
+    say(store, &question, text, &[rule]);
+    assert!(next(store).context.contains(text));
 }
 
 #[test]

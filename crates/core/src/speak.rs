@@ -339,12 +339,7 @@ pub(crate) fn material(
         "Memory: notes that share words with the latest steps",
         others.iter().map(show).collect(),
     );
-    // A task also names the steps that show something.
-    for what in named(&material.text) {
-        if source(writer, what)?.is_some() {
-            material.read.push(what);
-        }
-    }
+    read_the_named(writer, &mut material)?;
     let latest = steps.len().saturating_sub(LATEST);
     let lines = steps
         .iter()
@@ -374,6 +369,16 @@ fn named(text: &str) -> impl Iterator<Item = Ref> {
     NAMES
         .find_iter(text)
         .filter_map(|name| name.as_str().parse().ok())
+}
+
+/// A task also names the steps that show something, and whoever reads that may name them too.
+fn read_the_named(writer: &Writer, material: &mut Material) -> Result<()> {
+    for what in named(&material.text) {
+        if source(writer, what)?.is_some() {
+            material.read.push(what);
+        }
+    }
+    Ok(())
 }
 
 /// What the small model has found, and only what is needed to check it. `None` if nothing is left of it.
@@ -422,6 +427,7 @@ fn closer(writer: &Writer, context: &Context, hunch: &Hunch) -> Result<Option<Ma
         return Ok(None);
     }
     material.section("The sources that the quick reader names", lines);
+    read_the_named(writer, &mut material)?;
     let latest = latest_steps(writer, context, u64::MAX, LATEST + 2)?;
     material.section(
         "The latest steps of the agent, oldest first",
@@ -611,6 +617,12 @@ pub(crate) fn check(writer: &Writer, answer: &Value, read: &[Ref]) -> Result<Val
             return dropped(format!("{what} is gone"));
         };
         grounds.add(&text, at);
+    }
+    // It also compares them with what the agent has just done, and that has a time and numbers too.
+    for what in read.iter().filter(|what| matches!(what, Ref::Event(_))) {
+        if let Some((text, at)) = source(writer, *what)? {
+            grounds.add(&format!("{} {text}", local(at)), at);
+        }
     }
     if let Some(missing) = grounds.missing(&text) {
         return dropped(format!("none of its sources says {missing:?}"));
