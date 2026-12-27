@@ -2,6 +2,7 @@
 //! provider and never gets to see a key.
 
 use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::mpsc;
@@ -135,6 +136,8 @@ fn run(
         .args(arguments)
         .current_dir(folder)
         .env(ASKING, "1")
+        // Together with whatever it starts itself, so that all of it can be stopped.
+        .process_group(0)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -152,6 +155,9 @@ fn run(
             Ok(Some(status)) => break status,
             Ok(None) if started.elapsed() < limit => thread::sleep(Duration::from_millis(20)),
             Ok(None) => {
+                _ = Command::new("kill")
+                    .args(["-KILL", "--", &format!("-{}", child.id())])
+                    .status();
                 _ = child.kill();
                 _ = child.wait();
                 return Err(format!("no answer within {} seconds", limit.as_secs()));
@@ -325,14 +331,14 @@ mod tests {
             ("echo '[1]'", "the answer is no JSON: [1]"),
             ("true", "the answer is no JSON"),
             ("echo no login >&2; exit 3", "no login"),
-            ("sleep 3", "no answer within 1 seconds"),
+            ("sleep 9", "no answer within 1 seconds"),
             // It answers and leaves something running behind it.
-            ("sleep 3 & echo oops; exit 1", "ended with"),
+            ("sleep 9 & echo oops; exit 1", "ended with"),
         ] {
             let started = Instant::now();
             let problem = ask(&shell(script)).answer.unwrap_err();
             assert!(problem.contains(said), "{script}: {problem}");
-            assert!(started.elapsed() < Duration::from_millis(2_500), "{script}");
+            assert!(started.elapsed() < Duration::from_secs(5), "{script}");
         }
         let missing = Model {
             command: vec!["no-such-program-here".to_owned()],

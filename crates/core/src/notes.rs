@@ -127,6 +127,18 @@ impl NewNote {
 }
 
 impl Note {
+    /// All that it says.
+    pub(crate) fn everything(&self) -> String {
+        let more = [&self.reason, &self.condition, &self.when];
+        let more = more.into_iter().flatten().map(String::as_str);
+        let all: Vec<&str> = [self.text.as_str()]
+            .into_iter()
+            .chain(self.tags.iter().map(String::as_str))
+            .chain(more)
+            .collect();
+        all.join("\n")
+    }
+
     /// What a search looks at.
     fn searchable(&self) -> String {
         let more = [&self.reason, &self.condition];
@@ -359,6 +371,24 @@ pub(crate) fn latest(db: &Connection, scope: Scope, limit: usize) -> Result<Vec<
     )?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
     let rows = statement.query_map(params![all, project, limit], |row| row.get::<_, String>(0))?;
+    rows.map(|row| read_note(&row?)).collect()
+}
+
+/// The latest notes of one kind.
+pub(crate) fn of_kind(
+    db: &Connection,
+    scope: Scope,
+    kind: NoteKind,
+    limit: usize,
+) -> Result<Vec<Note>> {
+    let (all, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
+         AND json_extract(note, '$.kind') = ?3 ORDER BY updated_at DESC, id DESC LIMIT ?4",
+    )?;
+    let rows = statement.query_map(params![all, project, kind.name(), limit], |row| {
+        row.get::<_, String>(0)
+    })?;
     rows.map(|row| read_note(&row?)).collect()
 }
 

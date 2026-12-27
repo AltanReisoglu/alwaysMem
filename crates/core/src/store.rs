@@ -2,7 +2,7 @@
 //!
 //! Every process takes the lock file for each call, and first takes in what the others have written.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,7 @@ use crate::log::{Line, Log, Position, lock};
 use crate::people::{self, Listener};
 use crate::trace::{self, Recorded};
 use crate::view::{self, View};
+use crate::watch::Plan;
 
 /// The memory itself has a version, which will rise with every lesson that the gate lets in.
 pub const MEMORY_VERSION: &str = "s-1";
@@ -37,6 +38,10 @@ pub struct Store {
     clock: Clock,
     pub(crate) hints: Hints,
     pub(crate) listener: Listener,
+    /// How the second agent works, if there is one.
+    pub(crate) plan: Option<Plan>,
+    /// Up to where there was nothing to say about each run.
+    pub(crate) passed: HashMap<i64, u64>,
 }
 
 impl Store {
@@ -57,6 +62,8 @@ impl Store {
             clock,
             hints: Hints::default(),
             listener: Listener::default(),
+            plan: None,
+            passed: HashMap::new(),
         };
         store.catch_up()?;
         drop(lock);
@@ -78,6 +85,22 @@ impl Store {
             Listener::Person(person) => Listener::Person(people::name(person)),
             owner => owner,
         };
+    }
+
+    /// Somebody asks the models, and does it like this. The first agent waits for that before work that others notice.
+    pub fn set_plan(&mut self, plan: Option<Plan>) {
+        self.plan = plan;
+    }
+
+    /// Where the log ends. It is cheap to ask, and tells whether there is anything new.
+    pub fn end_of_log(&self) -> Result<(u32, u64)> {
+        let from = self.view.progress()?.1.segment;
+        Ok(self.log.end(from))
+    }
+
+    /// The number of the last event.
+    pub fn last_event(&mut self) -> Result<u64> {
+        self.read(view::last_event)
     }
 
     /// Does something for somebody else in between.

@@ -433,9 +433,11 @@ fn agent(
         input.project = input.project.or(project);
         input.person = input.person.or(person);
         let mut store = open()?;
+        let trouble = watch::attend(&mut store).err();
         let mut answer = serde_json::to_value(store.moment(moment, input)?)?;
         if matches!(moment, Moment::Wake | Moment::End) {
-            let told = store.refresh()?;
+            let mut told = store.refresh()?;
+            told.extend(trouble.map(|error| format!("the second agent isn't there: {error}")));
             if !told.is_empty() {
                 answer["told"] = json!(told);
             }

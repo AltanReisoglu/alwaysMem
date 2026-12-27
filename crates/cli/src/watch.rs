@@ -1,10 +1,19 @@
-//! Runs the second agent: which model it asks, and how much that may cost.
+//! Runs the second agent: which model it asks, how much that may cost, and the process that it lives in.
+//!
+//! The hooks start that process when there is none, and it ends on its own once nothing has happened for a while. So
+//! nobody has to install a service, and nothing runs while no agent does.
 
-use std::fs;
+use std::env;
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-use alwaysmem_core::{Began, Context, Purse, Store, Why, clock};
+use alwaysmem_core::{Began, Context, Plan, Purse, Question, Reader, Store, Strength, Why, clock};
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -14,6 +23,12 @@ use crate::model::{Model, millionths};
 
 /// The settings, in the folder of the memory.
 const FILE: &str = "watcher.json";
+/// Held by the process, so that there is only one.
+const LOCK: &str = "watcher.lock";
+/// How often the process looks for something new.
+const PAUSE: Duration = Duration::from_millis(200);
+/// It looks closer after this time, even if nothing seems new: money for a new day, or the end of a rest.
+const LONG_PAUSE: Duration = Duration::from_secs(20);
 /// For models that don't say what they cost.
 const MOST_LOOKS: u64 = 500;
 
@@ -32,6 +47,10 @@ pub enum WatchCommand {
     Status,
     /// Ask both models one small question, to see whether they answer and what that costs
     Check,
+    /// Read what there is to read, here and now, and end
+    Now,
+    /// Read along until nothing has happened for a while. The hooks start this on their own
+    Run,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -41,6 +60,15 @@ pub struct Settings {
     pub daily_usd: f64,
     #[serde(default = "most_looks")]
     pub daily_looks: u64,
+    /// Nothing that happened up to this event is read. It is the last one from when this was turned on.
+    #[serde(default)]
+    pub since: u64,
+    /// How long the first agent waits before work that others will notice.
+    #[serde(default = "patience")]
+    pub patience_seconds: f64,
+    /// The process ends once nothing has happened for this long.
+    #[serde(default = "idle_minutes")]
+    pub idle_minutes: f64,
     /// Reads along and decides whether something is worth a second look.
     pub small: Model,
     /// Writes what the first agent gets to read. It should be as strong as that one.
@@ -51,12 +79,23 @@ fn most_looks() -> u64 {
     MOST_LOOKS
 }
 
+fn patience() -> f64 {
+    4.5
+}
+
+fn idle_minutes() -> f64 {
+    10.0
+}
+
 impl Default for Settings {
     fn default() -> Settings {
         Settings {
             on: false,
             daily_usd: 0.25,
             daily_looks: MOST_LOOKS,
+            since: 0,
+            patience_seconds: patience(),
+            idle_minutes: idle_minutes(),
             small: Model::claude("claude-haiku-5-5", 0.02),
             strong: Model::claude("claude-sonnet-5-6", 0.06),
         }
@@ -94,6 +133,69 @@ impl Settings {
             looks: self.daily_looks,
         }
     }
+
+    /// What the store has to know, or `None` if the second agent is off.
+    fn plan(&self) -> Option<Plan> {
+        let reader = |model: &Model| Reader {
+            name: model.name(),
+            most: model.most(),
+        };
+        self.on.then(|| Plan {
+            since: self.since,
+            purse: self.purse(),
+            small: reader(&self.small),
+            strong: reader(&self.strong),
+            speaks: true,
+            patience: (self.patience_seconds.max(0.0) * 1000.0) as u64,
+        })
+    }
+
+    fn model(&self, strength: Strength) -> &Model {
+        match strength {
+            Strength::Small => &self.small,
+            Strength::Strong => &self.strong,
+        }
+    }
+}
+
+/// Gets the second agent going before an agent has its say, if it is on and isn't there yet.
+pub fn attend(store: &mut Store) -> Result<()> {
+    let plan = Settings::read(store.directory())?.plan();
+    if plan.is_some() && lock(store.directory())?.is_some() {
+        start(store.directory())?;
+    }
+    store.set_plan(plan);
+    Ok(())
+}
+
+/// `None` if the process is there already.
+fn lock(directory: &Path) -> Result<Option<File>> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(directory.join(LOCK))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error.into()),
+    }
+}
+
+fn start(directory: &Path) -> Result<()> {
+    Command::new(env::current_exe()?)
+        .arg("--dir")
+        .arg(directory)
+        .args(["watch", "run"])
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        // Whoever ends the hook doesn't end this.
+        .process_group(0)
+        .spawn()?;
+    Ok(())
 }
 
 pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
@@ -106,6 +208,9 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
                     return Err("--daily takes dollars, such as 0.25".into());
                 }
                 settings.daily_usd = *daily;
+            }
+            if !settings.on {
+                settings.since = store.last_event()?;
             }
             settings.on = true;
             settings.write(&directory)?;
@@ -124,6 +229,22 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
             println!("The second agent is off.");
         }
         WatchCommand::Status => show(store, &settings)?,
+        WatchCommand::Now => {
+            if !settings.on {
+                return Err("the second agent is off. Turn it on with: alwaysmem watch on".into());
+            }
+            let Some(_lock) = lock(&directory)? else {
+                println!("It is reading along already.");
+                return Ok(());
+            };
+            store.settle_looks()?;
+            let mut looks = 0;
+            while look(store, &settings)? {
+                looks += 1;
+            }
+            println!("looked {looks} times");
+        }
+        WatchCommand::Run => live(store, &directory)?,
         WatchCommand::Check => {
             for model in [&settings.small, &settings.strong] {
                 println!("{}: {}", model.name(), check(store, &settings, model)?);
@@ -133,14 +254,97 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
     Ok(())
 }
 
+/// Lives until it is turned off, nothing has happened for a while, or there is a new version of the program.
+fn live(store: &mut Store, directory: &Path) -> Result<()> {
+    let mut held = lock(directory)?;
+    for _ in 0..10 {
+        if held.is_none() {
+            // A hook that looks whether somebody is here holds it for an instant.
+            thread::sleep(Duration::from_millis(10));
+            held = lock(directory)?;
+        }
+    }
+    let Some(_lock) = held else {
+        return Ok(());
+    };
+    let program = env::current_exe().and_then(|path| Ok((path.clone(), inode(&path)?)));
+    let is_current = || match &program {
+        Ok((path, known)) => inode(path).is_ok_and(|now| now == *known),
+        Err(_) => true,
+    };
+    store.settle_looks()?;
+    let mut seen = None;
+    let (mut changed, mut looked) = (Instant::now(), Instant::now());
+    let mut idle = Duration::MAX;
+    loop {
+        let end = store.end_of_log()?;
+        let is_new = seen != Some(end);
+        if is_new || looked.elapsed() > LONG_PAUSE {
+            let settings = Settings::read(directory)?;
+            if !settings.on || !is_current() {
+                return Ok(());
+            }
+            let minutes = settings.idle_minutes.clamp(0.001, 1_440.0);
+            idle = Duration::from_secs_f64(minutes * 60.0);
+            seen = Some(end);
+            while look(store, &settings)? {
+                // What it writes itself is no news.
+                seen = Some(store.end_of_log()?);
+            }
+            looked = Instant::now();
+            if is_new {
+                changed = looked;
+            }
+        } else if changed.elapsed() > idle {
+            return Ok(());
+        } else {
+            thread::sleep(PAUSE);
+        }
+    }
+}
+
+fn inode(path: &Path) -> io::Result<(u64, u64)> {
+    let file = fs::metadata(path)?;
+    Ok((file.dev(), file.ino()))
+}
+
+/// Looks once, if there is something to look at.
+fn look(store: &mut Store, settings: &Settings) -> Result<bool> {
+    let Some(plan) = settings.plan() else {
+        return Ok(false);
+    };
+    let Some(question) = store.next_look(&plan)? else {
+        return Ok(false);
+    };
+    ask(store, settings, &question)?;
+    Ok(true)
+}
+
+fn ask(store: &mut Store, settings: &Settings, question: &Question) -> Result<()> {
+    let asked = settings.model(question.strength).ask(
+        &folder(store.directory())?,
+        question.system,
+        &question.schema,
+        &question.text,
+    );
+    let answer = asked.answer.as_ref().map_err(String::as_str);
+    store.hear(question, asked.spent, answer)?;
+    Ok(())
+}
+
 fn dollars(millionths: u64) -> String {
     format!("${:.4}", millionths as f64 / 1_000_000.0)
 }
 
 fn show(store: &mut Store, settings: &Settings) -> Result<()> {
+    let is_there = settings.on && lock(store.directory())?.is_none();
     println!(
         "The second agent is {}.",
-        if settings.on { "on" } else { "off" }
+        match (settings.on, is_there) {
+            (false, _) => "off",
+            (true, true) => "on, and reads along right now",
+            (true, false) => "on, and starts with the next step of an agent",
+        }
     );
     println!(
         "models: {}, {}",

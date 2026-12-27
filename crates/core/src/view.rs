@@ -15,7 +15,7 @@ use crate::log::Position;
 use crate::{notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 7;
+const SCHEMA_VERSION: i64 = 8;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -26,11 +26,13 @@ CREATE TABLE damaged (place TEXT);
 CREATE TABLE erased (event INTEGER PRIMARY KEY);
 CREATE TABLE event (
     id INTEGER PRIMARY KEY, at INTEGER NOT NULL, kind TEXT NOT NULL, author TEXT NOT NULL, subject TEXT,
-    ok INTEGER, private INTEGER NOT NULL, project TEXT, session TEXT, agent TEXT, content TEXT, person TEXT
+    ok INTEGER, private INTEGER NOT NULL, project TEXT, session TEXT, agent TEXT, content TEXT, person TEXT,
+    run INTEGER
 );
 CREATE INDEX event_subject ON event (subject) WHERE subject IS NOT NULL;
 CREATE INDEX event_project ON event (project, id);
 CREATE INDEX event_kind ON event (kind, id);
+CREATE INDEX event_run ON event (run, id) WHERE run IS NOT NULL;
 CREATE TABLE link (origin TEXT, kind TEXT, target TEXT, PRIMARY KEY (origin, kind, target)) WITHOUT ROWID;
 CREATE INDEX link_target ON link (target);
 CREATE VIRTUAL TABLE trace USING fts5(text);
@@ -77,9 +79,19 @@ CREATE TABLE job (
 ) WITHOUT ROWID;
 CREATE TABLE look (
     began INTEGER PRIMARY KEY, at INTEGER NOT NULL, stage TEXT NOT NULL, why TEXT NOT NULL, spent INTEGER NOT NULL,
-    model TEXT, answer INTEGER, failed TEXT
+    model TEXT, answer INTEGER, failed TEXT, run INTEGER, until INTEGER
 );
 CREATE INDEX look_at ON look (at);
+CREATE INDEX look_run ON look (run, until);
+CREATE INDEX look_answered ON look (began) WHERE stage = 'answered';
+CREATE TABLE news (
+    run INTEGER, why TEXT, event INTEGER NOT NULL, at INTEGER NOT NULL, PRIMARY KEY (run, why)
+) WITHOUT ROWID;
+CREATE INDEX news_event ON news (event);
+CREATE TABLE watched (run INTEGER PRIMARY KEY, is_small INTEGER NOT NULL, asked INTEGER, asked_at INTEGER);
+CREATE TABLE box (
+    run INTEGER PRIMARY KEY, look INTEGER NOT NULL, why TEXT NOT NULL, until INTEGER NOT NULL, said TEXT NOT NULL
+);
 ";
 
 pub(crate) struct View {
@@ -240,7 +252,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
     let context = body.map_or(&nowhere, |body| &body.context);
     let subject = event.subject.map(|subject| subject.to_string());
     db.prepare_cached(
-        "INSERT INTO event VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+        "INSERT INTO event VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         event.id,
@@ -255,6 +267,8 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
         context.agent,
         event.content,
         context.person,
+        body.filter(|_| event.kind.is_step())
+            .map(|body| body.context.run_number()),
     ])?;
     let origin = subject.unwrap_or_else(|| format!("k-{}", event.id));
     for each in &event.links {
@@ -278,7 +292,8 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: Option<&Body>) -> R
     let Some(body) = body else { return Ok(()) };
     match event.kind {
         Kind::Wake | Kind::Message | Kind::Before | Kind::After | Kind::End => {
-            trace::apply(db, event, body)
+            trace::apply(db, event, body)?;
+            watch::notice(db, event, body)
         }
         Kind::Note | Kind::Forget | Kind::Report => notes::apply(db, event, body),
         Kind::Task => tasks::apply(db, event, body),

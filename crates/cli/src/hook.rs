@@ -6,7 +6,7 @@ use alwaysmem_core::{Input, Moment, Store};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::{Result, project_at};
+use crate::{Result, project_at, watch};
 
 /// A subagent has a small job, and gets a small packet.
 const ROOM_OF_A_SUBAGENT: usize = 3_000;
@@ -127,10 +127,13 @@ fn try_answer(
     };
 
     let mut store = open()?;
+    // Without the second agent, the memory still works.
+    let trouble = watch::attend(&mut store).err();
     let answer = store.moment(moment, input)?;
     let mut output = json!({});
     if matches!(moment, Moment::Wake | Moment::End) {
-        let told = store.refresh()?;
+        let mut told = store.refresh()?;
+        told.extend(trouble.map(|error| format!("the second agent isn't there: {error}")));
         if !told.is_empty() {
             output["systemMessage"] = format!("alwaysmem: {}", told.join("\n")).into();
         }

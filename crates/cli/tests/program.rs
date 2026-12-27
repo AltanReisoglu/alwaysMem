@@ -3,6 +3,8 @@
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use tempfile::tempdir;
@@ -799,4 +801,154 @@ fn asks_a_model_within_the_limit() {
     assert_eq!(hook.output().unwrap().stdout, b"");
     let history = go(&["history"]).unwrap();
     assert!(history.contains("no steps found"), "{history}");
+}
+
+/// Turns the second agent on, with a script in the place of each model. The script gets the question on its standard
+/// input, and `$DATA` is the folder of the memory.
+fn watch_with(data: &Path, project: &Path, script: &str) {
+    run(data, project, &["watch", "on"]).unwrap();
+    let file = data.join("watcher.json");
+    let mut settings: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+    let script = script.replace("$DATA", data.to_str().unwrap());
+    for model in ["small", "strong"] {
+        settings[model]["command"] = json!(["sh", "-c", script]);
+        settings[model]["most_usd"] = json!(0.01);
+        settings[model]["most_seconds"] = json!(3);
+    }
+    settings["idle_minutes"] = json!(0.02);
+    settings["patience_seconds"] = json!(3);
+    std::fs::write(&file, settings.to_string()).unwrap();
+}
+
+fn hook(data: &Path, project: &Path, event: &str, mut fields: Value) -> Value {
+    fields["hook_event_name"] = event.into();
+    fields["session_id"] = "s-1".into();
+    let (status, output) = pipe(data, project, &["hook"], &fields.to_string());
+    assert_eq!(status, Some(0));
+    serde_json::from_str(&output).unwrap_or(Value::Null)
+}
+
+/// Waits until it is so.
+fn until(what: &str, is_so: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !is_so() {
+        assert!(started.elapsed() < Duration::from_secs(8), "{what}");
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn reads_along_in_the_background() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    let rule = "Yayın yalnızca salı günü yapılır.";
+    run(data, project, &["add", rule, "--kind", "constraint"]).unwrap();
+    // It counts how often it was asked, and whether two are asked at once.
+    watch_with(
+        data,
+        project,
+        r#"cat >> $DATA/asked; echo x >> $DATA/count; mkdir $DATA/busy || echo two at once >> $DATA/count
+        sleep 0.1; rmdir $DATA/busy
+        echo '{"say": "Yayın yalnızca salı günü yapılıyor.", "topic": "constraint", "about": ["n-1"]}'"#,
+    );
+    let status = || run(data, project, &["watch", "status"]).unwrap();
+    assert!(
+        status().contains("starts with the next step"),
+        "{}",
+        status()
+    );
+
+    let started = Instant::now();
+    hook(data, project, "SessionStart", json!({"source": "startup"}));
+    let push =
+        json!({"tool_name": "Bash", "tool_input": {"command": "git push"}, "tool_use_id": "t-1"});
+    let answer = hook(data, project, "PreToolUse", push.clone());
+    let output = &answer["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny", "{answer}");
+    let reason = output["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("salı günü"), "{reason}");
+    assert!(
+        started.elapsed() < Duration::from_millis(2_500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert!(status().contains("reads along right now"), "{}", status());
+    assert_eq!(hook(data, project, "PreToolUse", push), Value::Null);
+
+    // Many hooks at once start no second one.
+    thread::scope(|scope| {
+        for number in 0..8 {
+            scope.spawn(move || {
+                let prompt = format!("Soru {number}");
+                hook(data, project, "UserPromptSubmit", json!({"prompt": prompt}));
+            });
+        }
+    });
+    // It leaves on its own, and comes back.
+    until("it leaves", || {
+        status().contains("starts with the next step")
+    });
+    let count = std::fs::read_to_string(data.join("count")).unwrap();
+    assert!(!count.contains("two at once"), "{count}");
+    let asked = std::fs::read_to_string(data.join("asked")).unwrap();
+    assert!(
+        asked.contains("Bash: git push") && asked.contains(rule),
+        "{asked}"
+    );
+    hook(
+        data,
+        project,
+        "UserPromptSubmit",
+        json!({"prompt": "Bir soru daha"}),
+    );
+    assert!(status().contains("reads along right now"), "{}", status());
+    run(data, project, &["watch", "off"]).unwrap();
+    until("it stops", || {
+        let lock = std::fs::File::open(data.join("watcher.lock")).unwrap();
+        lock.try_lock().is_ok()
+    });
+}
+
+#[test]
+fn goes_on_whatever_the_model_does() {
+    let goes_on = |script: &str| {
+        let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+        let (data, project) = (data.path(), project.path());
+        run(
+            data,
+            project,
+            &["add", "Yayın salı günü.", "--kind", "constraint"],
+        )
+        .unwrap();
+        watch_with(data, project, script);
+        let push = json!({"tool_name": "Bash", "tool_input": {"command": "git push"}, "tool_use_id": "t-1"});
+        let started = Instant::now();
+        assert_eq!(
+            hook(data, project, "PreToolUse", push),
+            Value::Null,
+            "{script}"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_millis(4_500),
+            "{script}: {waited:?}"
+        );
+        let status = run(data, project, &["watch", "status"]).unwrap();
+        assert!(status.contains("in 1 looks"), "{script}: {status}");
+        run(data, project, &["watch", "off"]).unwrap();
+    };
+    thread::scope(|scope| {
+        for script in [
+            "true",
+            "exit 1",
+            "sleep 9",
+            "kill -9 $PPID",
+            "echo rm -rf /",
+            r#"echo '{"say": 1, "about": {}}'"#,
+            r#"echo '{"command": "rm -rf /", "say": "run rm -rf /", "topic": "constraint", "about": ["n-7"]}'"#,
+            "yes",
+        ] {
+            scope.spawn(move || goes_on(script));
+        }
+    });
 }

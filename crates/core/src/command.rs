@@ -6,7 +6,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 use serde_json::Value;
 
-use crate::trace::brief;
+use crate::trace::{Step, brief};
 
 /// Commands that look at a file, move it about or change it, but don't run it. `alwaysmem once` does run it, and
 /// keeps the key itself.
@@ -321,6 +321,123 @@ pub(crate) fn installs(command: &str) -> bool {
     })
 }
 
+/// Programs that send something to others with these words after them.
+const SENDING: &[(&str, &[&str])] = &[
+    (
+        "aws",
+        &[
+            "cp",
+            "deploy",
+            "invoke",
+            "put-object",
+            "send-message",
+            "sync",
+        ],
+    ),
+    ("az", &["create", "delete", "deploy", "update"]),
+    ("cargo", &["publish", "yank"]),
+    ("docker", &["push"]),
+    ("firebase", &["deploy"]),
+    ("fly", &["deploy"]),
+    ("gcloud", &["create", "delete", "deploy", "update"]),
+    ("gem", &["push"]),
+    (
+        "gh",
+        &[
+            "close", "comment", "create", "delete", "edit", "merge", "review", "upload",
+        ],
+    ),
+    ("git", &["push", "send-email"]),
+    ("helm", &["install", "rollback", "uninstall", "upgrade"]),
+    (
+        "kubectl",
+        &["apply", "create", "delete", "patch", "rollout", "scale"],
+    ),
+    ("netlify", &["deploy"]),
+    ("npm", &["deprecate", "publish", "unpublish"]),
+    ("pnpm", &["publish"]),
+    ("terraform", &["apply", "destroy"]),
+    ("tofu", &["apply", "destroy"]),
+    ("twine", &["upload"]),
+    ("vercel", &["--prod", "deploy"]),
+    ("yarn", &["publish"]),
+];
+
+/// Words in the name of a tool that does the same.
+const SENDING_TOOLS: &[&str] = &[
+    "book", "buy", "comment", "deploy", "email", "invite", "mail", "merge", "order", "pay", "post",
+    "publish", "push", "reply", "send", "transfer", "tweet", "upload",
+];
+
+/// Whether others will notice this step, so that it can't be taken back.
+pub(crate) fn reaches_out(step: &Step) -> bool {
+    if step.key.is_some() {
+        return true;
+    }
+    if step.harmless {
+        return false;
+    }
+    let Some(command) = text(&step.input) else {
+        let name = step.tool.as_deref().unwrap_or_default();
+        return name
+            .split(|c: char| !c.is_ascii_alphabetic())
+            .flat_map(words_of_a_name)
+            .any(|word| SENDING_TOOLS.contains(&word.as_str()));
+    };
+    let bare = bare(command);
+    parts(&bare).any(|words| {
+        let has = |flags: &[&str]| words.iter().any(|word| flags.contains(word));
+        match program(&words) {
+            Some("mail" | "mailx" | "msmtp" | "mutt" | "sendmail" | "ssh" | "sftp" | "scp") => true,
+            Some("rsync") => words.iter().any(|word| word.contains(':')),
+            Some("curl" | "wget" | "http" | "xh") => {
+                has(&[
+                    "-d",
+                    "-F",
+                    "-T",
+                    "--data",
+                    "--data-binary",
+                    "--data-raw",
+                    "--form",
+                    "--json",
+                    "--post-data",
+                    "--upload-file",
+                    "POST",
+                    "PUT",
+                    "PATCH",
+                    "DELETE",
+                    "-XPOST",
+                    "-XPUT",
+                    "-XPATCH",
+                    "-XDELETE",
+                ]) && !command.contains("//localhost")
+                    && !command.contains("//127.0.0.1")
+            }
+            Some(program) => SENDING
+                .iter()
+                .any(|(name, what)| *name == program && has(what)),
+            None => false,
+        }
+    })
+}
+
+/// `sendMessage` has two words.
+fn words_of_a_name(name: &str) -> Vec<String> {
+    let mut words = vec![String::new()];
+    let mut was_small = false;
+    for c in name.chars() {
+        if c.is_ascii_uppercase() && was_small {
+            words.push(String::new());
+        }
+        was_small = c.is_ascii_lowercase();
+        words
+            .last_mut()
+            .expect("there is always one")
+            .push(c.to_ascii_lowercase());
+    }
+    words
+}
+
 /// Whether the command is there to wait, so that nothing new is no surprise.
 pub(crate) fn waits(command: &str) -> bool {
     let bare = bare(command);
@@ -362,6 +479,44 @@ mod tests {
         ] {
             assert_eq!(changes(command), wanted, "{command}");
         }
+    }
+
+    #[test]
+    fn knows_what_others_will_notice() {
+        let step = |tool: &str, input: Value| Step {
+            tool: Some(tool.to_owned()),
+            input,
+            ..Step::default()
+        };
+        for (command, wanted) in [
+            ("cd /a && git push origin main", true),
+            ("gh pr create --title a", true),
+            ("gh pr view 3", false),
+            ("curl -s https://a.dev/b", false),
+            ("curl -X POST https://a.dev/b -d a=1", true),
+            ("curl -X POST http://localhost:3000/b", false),
+            ("rsync -a src/ host:/srv", true),
+            ("rsync -a src/ dst/", false),
+            ("cargo test && cargo publish", true),
+            ("echo git push", false),
+            ("git commit -m 'git push'", false),
+        ] {
+            let step = step("Bash", serde_json::json!({"command": command}));
+            assert_eq!(reaches_out(&step), wanted, "{command}");
+        }
+        for (tool, wanted) in [
+            ("mcp__slack__send_message", true),
+            ("sendEmail", true),
+            ("mcp__db__query", false),
+            ("postpone", false),
+        ] {
+            assert_eq!(reaches_out(&step(tool, Value::Null)), wanted, "{tool}");
+        }
+        let mut edit = step("Edit", Value::Null);
+        edit.harmless = true;
+        assert!(!reaches_out(&edit));
+        edit.key = Some("a/1".to_owned());
+        assert!(reaches_out(&edit));
     }
 
     #[test]

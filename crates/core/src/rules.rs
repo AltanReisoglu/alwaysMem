@@ -93,7 +93,7 @@ fn fits(step: &Step, when: &str) -> bool {
 fn is_fresh(db: &Connection, run: i64, key: &str, now: u64) -> Result<bool> {
     let told: Option<(u64, u64)> = db
         .prepare_cached(
-            "SELECT event, at FROM hinted JOIN event ON event.id = hinted.event WHERE run = ?1 AND key = ?2",
+            "SELECT event, at FROM hinted JOIN event ON event.id = hinted.event WHERE hinted.run = ?1 AND key = ?2",
         )?
         .query_row(params![run, key], |row| Ok((row.get(0)?, row.get(1)?)))
         .optional()?;
@@ -195,6 +195,7 @@ impl Writer<'_> {
                 times: 1,
                 about: due.iter().filter_map(|rule| rule.note).collect(),
                 held: false,
+                look: None,
             },
             keys: due.into_iter().map(|rule| rule.key).collect(),
         }))

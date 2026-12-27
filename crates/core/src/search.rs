@@ -116,6 +116,10 @@ pub(crate) fn words(text: &str) -> Vec<String> {
         .collect()
 }
 
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn fold(text: &str) -> String {
     text.chars()
         .flat_map(char::to_lowercase)

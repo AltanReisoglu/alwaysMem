@@ -4,15 +4,21 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use std::thread;
+use std::time::{Duration, Instant};
+
 use crate::clock::local;
+use crate::command;
 use crate::compile::{MOST_NOTES, show};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Draft, Kind, Ref};
 use crate::obligations::{self, Begin};
 use crate::people::{self, Listener};
-use crate::reflex::{self, Act, Hint, Outcome};
+use crate::reflex::{self, Act, Finding, Hint, Outcome};
+use crate::speak;
 use crate::store::Store;
 use crate::trace::{self, Step};
+use crate::watch;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moment {
@@ -117,6 +123,9 @@ impl Store {
             hint: None,
             event: None,
         };
+        if moment == Moment::Before {
+            self.wait_for_word(&context, &step)?;
+        }
         let id = match moment {
             Moment::Wake => {
                 let told = if step.source.as_deref() == Some("compact") {
@@ -153,7 +162,13 @@ impl Store {
                 let mut draft = Draft::new(Kind::Message, Author::User).body(&context, &step);
                 draft.shown = found.iter().map(|note| note.id).collect();
                 draft.held = held.iter().map(|note| note.id).collect();
-                self.write()?.append(draft)?.id
+                let mut writer = self.write()?;
+                let word = speak::finding(&writer, &context, None)?;
+                if let Some(told) = writer.tell(run, &context, word.into_iter().collect())? {
+                    answer.context = join(&answer.context, &told.text);
+                    answer.hint = Some(draft.telling(told));
+                }
+                writer.append(draft)?.id
             }
             Moment::Before => {
                 if step.tool.is_none() {
@@ -162,6 +177,7 @@ impl Store {
                     );
                 }
                 let mut writer = self.write()?;
+                let mut held = None;
                 let project = context.project.as_deref();
                 if let Some(key) = &step.key {
                     obligations::check_owner(writer.db(), key)?;
@@ -209,10 +225,32 @@ impl Store {
                     },
                     None => None,
                 };
-                let rules = match stopped {
+                let mut rules = match stopped {
                     Some(_) => None,
                     None => writer.remind(&context, &step)?,
                 };
+                let mut word = None;
+                if stopped.is_none() && rules.is_none() {
+                    let mut job = Draft::new(Kind::Before, Author::Agent).body(&context, &step);
+                    let job = command::reaches_out(&step).then(|| reflex::number_of(job.clean()));
+                    word = speak::finding(&writer, &context, job)?;
+                    let is_urgent = |finding: &mut Finding| {
+                        finding.said.as_ref().is_some_and(|said| said.is_urgent)
+                    };
+                    if let Some(urgent) = word.take_if(is_urgent) {
+                        // Told with the step, it would come too late.
+                        match writer.tell(run, &context, vec![urgent])? {
+                            Some(mut told) if !told.hint.held => {
+                                told.text.push_str(
+                                    "\nalwaysmem stopped this step once because of that. If the step is in line with it, \
+                                     run it again and it will go through.",
+                                );
+                                rules = Some(told);
+                            }
+                            kept => held = kept,
+                        }
+                    }
+                }
                 if stopped.is_some() || rules.is_some() {
                     // It never ran, so it can't settle the job.
                     step.key = None;
@@ -233,8 +271,13 @@ impl Store {
                 } else {
                     let mut draft = Draft::new(Kind::Before, Author::Agent).body(&context, &step);
                     let act = Act::of(draft.clean());
-                    let found = reflex::before_step(writer.db(), run, project, &act)?;
-                    if let Some(told) = writer.tell(run, &context, found)? {
+                    let mut found = reflex::before_step(writer.db(), run, project, &act)?;
+                    found.extend(word);
+                    let told = match held {
+                        Some(held) => Some(held),
+                        None => writer.tell(run, &context, found)?,
+                    };
+                    if let Some(told) = told {
                         answer.context = told.text.clone();
                         answer.hint = Some(draft.telling(told));
                     }
@@ -277,7 +320,8 @@ impl Store {
                     let data = draft.clean();
                     let act = Act::ended(data, act);
                     let outcome = Outcome::of(&act, data, input.ok);
-                    let found = reflex::after_step(writer.db(), run, &act, &outcome)?;
+                    let mut found = reflex::after_step(writer.db(), run, &act, &outcome)?;
+                    found.extend(speak::finding(&writer, &context, None)?);
                     if let Some(told) = writer.tell(run, &context, found)? {
                         answer.context = told.text.clone();
                         answer.hint = Some(draft.telling(told));
@@ -292,5 +336,46 @@ impl Store {
         };
         answer.event = Some(Ref::Event(id));
         Ok(answer)
+    }
+
+    /// Before work that others will notice, the second agent gets a moment to look at it.
+    fn wait_for_word(&mut self, context: &Context, step: &Step) -> Result<()> {
+        let Some(plan) = self.plan.clone() else {
+            return Ok(());
+        };
+        if !plan.speaks || plan.patience == 0 {
+            return Ok(());
+        }
+        let wanted = {
+            let mut writer = self.write()?;
+            let project = context.project.as_deref();
+            let is_job = !step.harmless
+                && obligations::key_for(writer.db(), project, &step.input, writer.now())?.is_some();
+            if !is_job && !command::reaches_out(step) {
+                return Ok(());
+            }
+            writer.want_look(&plan, context, step)?
+        };
+        let Some(wanted) = wanted else {
+            return Ok(());
+        };
+        let run = context.run_number();
+        let started = Instant::now();
+        while started.elapsed() < Duration::from_millis(plan.patience) {
+            thread::sleep(Duration::from_millis(30));
+            if self.read(|db| watch::is_over(db, run, wanted))? {
+                break;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One text after the other, if there is one already.
+fn join(first: &str, then: &str) -> String {
+    match (first.trim_end(), then) {
+        ("", then) => then.to_owned(),
+        (first, "") => first.to_owned(),
+        (first, then) => format!("{first}\n\n{then}"),
     }
 }
