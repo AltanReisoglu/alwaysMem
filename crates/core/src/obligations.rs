@@ -89,6 +89,7 @@ pub struct Schedule {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct NewObligation {
     pub kind: ObligationKind,
     pub what: String,

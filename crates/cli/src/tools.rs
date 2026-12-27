@@ -126,6 +126,10 @@ pub struct ChangeTask {
     id: Option<Ref>,
     #[serde(flatten)]
     change: TaskChange,
+    /// Fields that don't exist, so that a wrong name is no silent loss.
+    #[serde(flatten)]
+    #[schemars(skip)]
+    unknown: serde_json::Map<String, Value>,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -311,6 +315,13 @@ pub fn tasks(store: &mut Store, context: &Context, input: Tasks) -> Result<Reply
 }
 
 pub fn change_task(store: &mut Store, context: &Context, input: ChangeTask) -> Result<Reply> {
+    if let Some(name) = input.unknown.keys().next() {
+        return Err(format!(
+            "a task has no field `{name}`. It has goal, purpose, next, items, requirements, proposals, questions, \
+             answered, tried, settings and closed"
+        )
+        .into());
+    }
     let task = store.change_task(context, input.id, input.change)?;
     let text = match task.task.closed {
         Some(_) => format!("closed {}", task.id),

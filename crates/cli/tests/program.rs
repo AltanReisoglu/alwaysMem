@@ -447,6 +447,23 @@ fn any_agent_can_use_it() {
         assert!(answer["error"].as_str().unwrap().contains(hint), "{answer}");
     }
 
+    for (tool, input) in [
+        (
+            "change_task",
+            r#"{"goal": "a", "purpose": "b", "next": "c", "finished": []}"#,
+        ),
+        ("owe", r#"{"kind": "promise", "what": "a", "whom": "b"}"#),
+        ("recall", r#"{"q": "a"}"#),
+    ] {
+        let error = run(data.path(), project.path(), &["tool", tool, input]).unwrap_err();
+        assert!(
+            ["finished", "whom", "`q`"]
+                .iter()
+                .any(|name| error.contains(name)),
+            "{error}"
+        );
+    }
+
     // Without a memory an agent goes on, but not with a job that may have been done before.
     std::fs::write(
         data.path().join("events/000001.jsonl"),
@@ -579,4 +596,22 @@ fn answers_the_hooks_of_claude_code() {
         "{answer}"
     );
     assert!(answer.get("hookSpecificOutput").is_none());
+}
+
+/// The agent that people are shown in the README.
+#[test]
+fn the_example_in_python_works() {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python");
+    let test = Command::new("python3")
+        .arg("test_agent.py")
+        .current_dir(folder)
+        .env("ALWAYSMEM", env!("CARGO_BIN_EXE_alwaysmem"))
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output();
+    let output = test.expect("this test needs python3");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }

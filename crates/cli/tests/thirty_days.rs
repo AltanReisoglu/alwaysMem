@@ -43,8 +43,8 @@ type Life<T> = Result<T, Dead>;
 struct Request {
     at: u64,
     what: Value,
-    /// The agent has written it down.
-    taken: bool,
+    /// When the agent had written it down.
+    taken: Option<u64>,
 }
 
 struct Simulation {
@@ -59,6 +59,8 @@ struct Simulation {
     /// What was done to the world, and how often.
     done: BTreeMap<String, usize>,
     inbox: Vec<Request>,
+    /// The long piece of work was begun, as far as the one who asked for it knows.
+    begun: bool,
     packets: Vec<usize>,
 }
 
@@ -67,7 +69,7 @@ impl Simulation {
         let mut inbox = vec![Request {
             at: START,
             what: json!({"kind": "schedule", "what": "günlük rapor", "schedule": {"at": "09:00", "zone": "Europe/Istanbul"}}),
-            taken: false,
+            taken: None,
         }];
         for day in 0..DAYS - 3 {
             let at = START + day * 24 * HOUR + 10 * HOUR;
@@ -75,7 +77,7 @@ impl Simulation {
             inbox.push(Request {
                 at,
                 what: json!({"kind": "promise", "what": format!("cevap-{day}"), "person": "Ali", "due": due}),
-                taken: false,
+                taken: None,
             });
             if day % 3 == 0 {
                 let name = format!("fatura-{day}");
@@ -83,7 +85,7 @@ impl Simulation {
                 inbox.push(Request {
                     at,
                     what,
-                    taken: false,
+                    taken: None,
                 });
             }
         }
@@ -97,6 +99,7 @@ impl Simulation {
             unknown: 0,
             done: BTreeMap::new(),
             inbox,
+            begun: false,
             packets: Vec::new(),
         }
     }
@@ -178,12 +181,12 @@ impl Simulation {
         self.packets.push(packet);
 
         for index in 0..self.inbox.len() {
-            if self.inbox[index].at <= self.now && !self.inbox[index].taken {
+            if self.inbox[index].at <= self.now && self.inbox[index].taken.is_none() {
                 let what = self.inbox[index].what.clone();
                 self.memory(&["agent", "message"], &json!({"text": what["what"]}))?;
                 self.tool("owe", what)?;
                 self.may_die()?;
-                self.inbox[index].taken = true;
+                self.inbox[index].taken = Some(self.now);
             }
         }
 
@@ -229,15 +232,14 @@ impl Simulation {
     fn work(&mut self) -> Life<()> {
         let tasks = self.tool("tasks", json!({}))?;
         let Some(task) = tasks["tasks"].get(0) else {
-            if self.now < START + 24 * HOUR {
-                self.tool(
-                    "change_task",
-                    json!({"goal": "Veriyi taşı", "purpose": "Eski sunucu kapanacak",
-                    "next": "adım 0"}),
-                )?;
+            if !self.begun {
+                let task = json!({"goal": "Veriyi taşı", "purpose": "Eski sunucu kapanacak", "next": "adım 0"});
+                self.tool("change_task", task)?;
+                self.begun = true;
             }
             return Ok(());
         };
+        self.begun = true;
         let next: usize = task["next"].as_str().unwrap()["adım ".len()..]
             .parse()
             .unwrap();
@@ -292,8 +294,11 @@ impl Simulation {
             .keys()
             .filter(|name| name.starts_with("rapor"))
             .collect();
-        // On the first day it may only have heard of the report after nine o'clock.
-        for day in alive.iter().filter(|day| (2..=DAYS).contains(day)) {
+        // Times that had passed before the agent heard of the report were never asked for.
+        let heard = self.inbox[0].taken.unwrap();
+        let is_owed =
+            |day: &&u64| (1..=DAYS).contains(*day) && START + (**day * 24 - 15) * HOUR > heard;
+        for day in alive.iter().filter(is_owed) {
             let date = format!("2026-12-{day:02}-0900");
             assert!(
                 reports.iter().any(|name| name.ends_with(&date)),
@@ -356,14 +361,17 @@ fn run(seeds: std::ops::Range<u64>, obeys: bool) -> Vec<Simulation> {
 
 #[test]
 fn nothing_is_done_twice_and_nothing_is_dropped() {
-    // More of them with ALWAYSMEM_SEEDS=100.
-    let seeds = std::env::var("ALWAYSMEM_SEEDS").map_or(6, |seeds| seeds.parse().unwrap());
+    // Others with ALWAYSMEM_SEEDS=7-60.
+    let seeds = std::env::var("ALWAYSMEM_SEEDS").unwrap_or("1-6".into());
+    let (from, seeds) = seeds.split_once('-').unwrap();
+    let (from, seeds): (u64, u64) = (from.parse().unwrap(), seeds.parse().unwrap());
     let mut deaths = 0;
-    for first in (1..=seeds).step_by(6) {
+    for first in (from..=seeds).step_by(6) {
         for (seed, it) in (first..).zip(run(first..(first + 6).min(seeds + 1), true)) {
             let largest = *it.packets.iter().max().unwrap();
             println!(
-                "seed {seed}: {} deaths, {} jobs, {} looked up, largest packet {largest}, last {}",
+                "seed {seed}: heard of the report after {} hours, {} deaths, {} jobs, {} looked up, largest packet {largest}, last {}",
+                (it.inbox[0].taken.unwrap() - START) / HOUR,
                 it.deaths,
                 it.done.len(),
                 it.unknown,
