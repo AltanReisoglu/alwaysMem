@@ -1,0 +1,152 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>alwaysMem banner</title>
+<style>html,body{margin:0;background:#888}canvas{display:block}</style>
+<canvas id="c" width="2560" height="980"></canvas>
+<script>
+// The name is tied from one cord that never ends, like the main cord of a quipu, the knotted cords in which the Inca
+// kept their records. Every pendant is a session: it ends, and its knots stay.
+//
+// To draw banner.png again, from this folder:
+//   google-chrome --headless --hide-scrollbars --window-size=2560,980 --screenshot=big.png "file://$PWD/banner.html"
+//   convert big.png -resize 2000x -strip banner.png
+// Another arrangement of the pendants: banner.html?seed=5
+const V = new URLSearchParams(location.search);
+const BACK = '#' + (V.get('back') || 'd3e1e1'), MAIN = '#' + (V.get('main') || '23304f');
+const c = document.getElementById('c'), g = c.getContext('2d'), W = c.width, H = c.height;
+let seed = +(V.get('seed') || 23);
+const rnd = () => ((seed = (seed * 1103515245 + 12345) % 2147483648) / 2147483648);
+const between = (a, b) => a + (b - a) * rnd();
+const hex = (h) => [1, 3, 5].map((i) => parseInt(h.slice(i, i + 2), 16));
+const mix = (a, b, t) => a.map((x, i) => x + (b[i] - x) * t);
+const css = (a, o = 1) => `rgba(${a.map(Math.round).join(',')},${o})`;
+
+// A smooth line through points, cut into equal small steps.
+function smooth(points, step = 2) {
+  const at = (a, b, d, e, t) => {
+    const k = (p, q) => Math.max(1e-3, Math.hypot(p[0] - q[0], p[1] - q[1])) ** 0.5;
+    const t0 = 0, t1 = t0 + k(a, b), t2 = t1 + k(b, d), t3 = t2 + k(d, e), x = t1 + (t2 - t1) * t;
+    const l = (p, q, s, r) => [0, 1].map((i) => (p[i] * (r - x) + q[i] * (x - s)) / (r - s));
+    const A1 = l(a, b, t0, t1), A2 = l(b, d, t1, t2), A3 = l(d, e, t2, t3);
+    return l(l(A1, A2, t0, t2), l(A2, A3, t1, t3), t1, t2);
+  };
+  const p = [points[0].map((x, i) => 2 * x - points[1][i]), ...points,
+    points.at(-1).map((x, i) => 2 * x - points.at(-2)[i])];
+  const raw = [];
+  for (let i = 1; i < p.length - 2; i++) for (let n = 0; n < 40; n++) raw.push(at(p[i - 1], p[i], p[i + 1], p[i + 2], n / 40));
+  raw.push(points.at(-1));
+  const out = [raw[0]]; let left = step;
+  for (let i = 1; i < raw.length; i++) {
+    let a = raw[i - 1]; const b = raw[i]; let d = Math.hypot(b[0] - a[0], b[1] - a[1]);
+    while (d >= left) { a = [a[0] + (b[0] - a[0]) * left / d, a[1] + (b[1] - a[1]) * left / d]; out.push(a); d -= left; left = step; }
+    left -= d;
+  }
+  return out;
+}
+const angle = (p, i) => { const a = p[Math.max(0, i - 2)], b = p[Math.min(p.length - 1, i + 2)]; return Math.atan2(b[1] - a[1], b[0] - a[0]); };
+
+function shadow(path, w, dx = 9, dy = 14, blur = 13, dark = 0.3) {
+  g.save(); g.filter = `blur(${blur}px)`; g.strokeStyle = `rgba(20,30,40,${dark})`; g.lineWidth = w * 0.95; g.lineCap = g.lineJoin = 'round';
+  g.beginPath(); path.forEach((p, i) => g[i ? 'lineTo' : 'moveTo'](p[0] + dx, p[1] + dy)); g.stroke(); g.restore();
+}
+// One turn of the yarn, lying across the cord.
+function turn(x, y, a, long, thick, color) {
+  g.save(); g.translate(x, y); g.rotate(a);
+  const light = Math.cos(a - Math.PI / 2 - 0.9) < 0 ? 1 : -1; // from the upper left
+  const f = g.createLinearGradient(0, -thick, 0, thick);
+  const hi = mix(color, [255, 250, 235], 0.3), lo = mix(color, [12, 10, 24], 0.5);
+  f.addColorStop(0, css(light > 0 ? hi : lo)); f.addColorStop(0.45, css(color)); f.addColorStop(1, css(light > 0 ? lo : hi));
+  g.fillStyle = f; g.beginPath(); g.ellipse(0, 0, long, thick, 0, 0, 7); g.fill();
+  g.lineWidth = Math.max(0.7, thick * 0.09); // fibres
+  for (let k = -2; k <= 2; k++) {
+    g.strokeStyle = css(mix(color, k % 2 ? [255, 250, 235] : [10, 8, 20], 0.35), 0.4);
+    g.beginPath(); g.ellipse(0, k * thick * 0.3, long * 0.86, thick * 0.18, 0, Math.PI, Math.PI * 1.9); g.stroke();
+  }
+  g.restore();
+}
+function cord(path, w, colors, from = 0, to = path.length) {
+  const gap = Math.max(2, Math.round(w * 0.30 / 2));
+  for (let i = from; i < to; i += gap) {
+    const n = Math.round(i / gap);
+    turn(path[i][0], path[i][1], angle(path, i) + 0.92, w * 0.60, w * 0.29, colors[n % colors.length]);
+  }
+}
+// A long knot: the cord wound around itself.
+function knot(path, i, w, color, turns) {
+  const gap = Math.round(w * 0.46 / 2), first = i - Math.round((turns - 1) * gap / 2);
+  for (let n = 0; n < turns; n++) {
+    const at = Math.min(path.length - 1, Math.max(0, first + n * gap)), p = path[at];
+    const bulge = 0.84 + 0.18 * Math.sin(Math.PI * (n + 0.5) / turns);
+    turn(p[0], p[1], angle(path, at) + Math.PI / 2 - 0.22, w * bulge, w * 0.37, color);
+  }
+}
+
+// The name, as one line. x to the right, y up; small letters are 100 high.
+const letters = {
+  a: [[[8, 0], [48, 0], [74, 34], [78, 88], [50, 101], [16, 84], [3, 46], [19, 8], [48, 6], [75, 42], [87, 93], [87, 40], [106, 4]], 134],
+  // After a w the cord comes in from above.
+  A: [[[24, 86], [58, 98], [84, 90], [54, 99], [18, 84], [4, 46], [20, 8], [48, 6], [75, 42], [87, 93], [87, 40], [106, 4]], 134],
+  l: [[[36, 90], [58, 180], [56, 226], [36, 238], [20, 214], [13, 130], [14, 44], [38, 3]], 66],
+  w: [[[22, 92], [21, 34], [43, 4], [68, 26], [80, 91], [80, 36], [102, 4], [130, 28], [140, 88], [158, 78]], 168],
+  y: [[[20, 94], [19, 38], [43, 8], [72, 34], [86, 94], [83, -16], [68, -92], [38, -96], [40, -52], [92, 2]], 116],
+  s: [[[34, 70], [50, 110], [66, 66], [62, 18], [34, 2], [16, 14], [44, 0], [88, 6]], 116],
+  M: [[[28, 90], [44, 190], [58, 200], [64, 120], [64, 8], [82, 120], [112, 200], [126, 194], [130, 110], [130, 8], [148, 120], [178, 200], [193, 190], [197, 100], [202, 26], [226, 3]], 254],
+  e: [[[42, 40], [62, 82], [40, 104], [15, 66], [22, 14], [60, 3]], 92],
+  m: [[[24, 90], [35, 50], [35, 6], [52, 68], [80, 95], [93, 50], [93, 6], [110, 68], [138, 95], [152, 56], [160, 20], [186, 2]], 206],
+};
+const size = 1.62, base = 466;
+let pen = 0; const word = [];
+for (const letter of 'alwAysMem') { const [points, wide] = letters[letter]; for (const [x, y] of points) word.push([pen + x, y]); pen += wide; }
+const start = (W - pen * size) / 2;
+const put = ([x, y]) => [start + x * size, base - y * size];
+const line = [[-160, base - 60], [start * 0.45, base + 12], [start - 30, base + 4], ...word.map(put), [start + (pen + 40) * size, base + 6], [W - start * 0.4, base + 16], [W + 160, base - 70]];
+const main = smooth(line);
+
+g.fillStyle = BACK; g.fillRect(0, 0, W, H);
+
+// Dyes that Andean weavers had: cochineal, indigo, molle yellow, chilca green, walnut and undyed cotton.
+const dyes = { red: '#b3263a', pink: '#dd7f86', blue: '#2f5d8c', sky: '#86aec4', yellow: '#e0a52b', green: '#5b7f4b', brown: '#6b4229', white: '#f3ead6' };
+const kinds = [['red'], ['white'], ['yellow'], ['blue', 'white'], ['pink'], ['green'], ['brown', 'yellow'], ['sky'], ['red', 'yellow'], ['brown'], ['white', 'red'], ['blue']];
+// Pendants hang where the cord is low and nothing is in their way.
+const low = [];
+for (let x = 70; x < W - 40; x += between(52, 76)) {
+  let best = -1; main.forEach((p, i) => { if (Math.abs(p[0] - x) < 5 && p[1] < base + 40 && (best < 0 || p[1] > main[best][1])) best = i; });
+  const underY = x > start + 515 * size && x < start + 612 * size;
+  if (best >= 0 && main[best][1] > base - 32 && !underY) low.push(best);
+}
+const pendants = low.map((i, n) => {
+  const [x, y] = main[i], w = between(15, 19), long = between(210, 480) * (0.86 + 0.2 * Math.sin(n * 0.9));
+  const sway = between(-20, 20), end = Math.min(H - 60, y + long);
+  return { i, w, colors: kinds[n % kinds.length].map((k) => hex(dyes[k])), path: smooth([[x, y - 4], [x + sway * 0.1, y + long * 0.25], [x + sway * 0.7, y + long * 0.62], [x + sway, end]]) };
+});
+const left = (p) => p.path[0][0];
+for (let n = 1, last = -9; n < pendants.length - 1; n++) {
+  const p = pendants[n], room = left(pendants[n + 1]) - left(p);
+  if (room < 84 || n - last < 5) continue;
+  last = n;
+  const at = Math.round(p.path.length * 0.3), [x, y] = p.path[at], way = 1, long = between(150, 210);
+  p.child = { at, w: p.w * 0.8, colors: [hex(dyes[['yellow', 'red', 'blue', 'green'][n % 4]])], path: smooth([[x, y], [x + way * 22, y + 14], [x + way * 33, y + long * 0.5], [x + way * 30, y + long]]) };
+}
+const hanging = pendants.flatMap((p) => (p.child ? [p.child, p] : [p]));
+for (const p of hanging) shadow(p.path, p.w);
+shadow(main, 27);
+for (const p of hanging) {
+  cord(p.path, p.w, p.colors);
+  // Knots sit in groups, as tens and ones do on a real one.
+  let at = between(50, 80);
+  while (at < p.path.length - 34) {
+    const turns = 2 + Math.floor(rnd() * 4);
+    knot(p.path, Math.round(at), p.w, p.colors[0], turns);
+    at += turns * p.w * 0.23 + (rnd() < 0.4 ? between(15, 21) : between(38, 70));
+  }
+  knot(p.path, p.path.length - 10, p.w, p.colors[0], 2);
+}
+const color = hex(MAIN);
+cord(main, 27, [color, mix(color, [255, 255, 255], 0.1)]);
+for (const p of pendants) { // the loop that holds a pendant
+  const [x, y] = main[p.i];
+  for (const d of [-0.36, 0.36]) turn(x + d * p.w, y + 1, Math.PI / 2 + 0.08, 20, p.w * 0.34, p.colors[0]);
+}
+for (const { path, child, w } of pendants) if (child) turn(...path[child.at], 0.15, w * 0.9, w * 0.4, child.colors[0]);
+document.title = 'ready';
+</script>
