@@ -55,7 +55,7 @@ pub struct Remember {
     /// True to keep it out of the files that people read.
     #[serde(default)]
     private: bool,
-    /// True to tell it to everybody. By default only the person you are talking with hears of it, if there are several.
+    /// True if you also need it while you talk with others or work on your own, such as a rule about when somebody may be written to, or a number for a report. Everybody may hear all of its text then, so leave out what is private. By default only the person you are talking with hears of it, if there are several.
     #[serde(default)]
     share: bool,
 }
@@ -309,7 +309,9 @@ pub fn added(added: Added, person: Option<&str>) -> Result<Reply> {
     };
     if let (true, Some(person)) = (new, person) {
         text.push_str(&format!(
-            ". Only {person} gets to hear it, unless you `share` it"
+            ". Only {person} gets to hear it: while you talk with somebody else or work on your own, you won't know it. \
+             If you need it then too, such as a rule about when to write to {person} or a number for a report, save it \
+             again with `share`: true, without what is private"
         ));
     }
     Reply::new(text, json!({"id": id, "new": new}))
