@@ -9,12 +9,15 @@ use std::path::{Path, PathBuf};
 use rusqlite::Connection;
 
 use crate::clock::{self, Clock};
+use crate::compile::Hints;
 use crate::content::{Contents, folder};
 use crate::error::{Error, Result};
 use crate::event::{Body, Draft, Envelope, Kind, Ref};
+use crate::import;
 use crate::log::{Line, Log, Position, lock};
+use crate::people::{self, Listener};
+use crate::trace::{self, Recorded};
 use crate::view::{self, View};
-use crate::{import, redact};
 
 /// The memory itself has a version, which will rise with every lesson that the gate lets in.
 pub const MEMORY_VERSION: &str = "s-1";
@@ -32,6 +35,8 @@ pub struct Store {
     pub(crate) log: Log,
     view: View,
     clock: Clock,
+    pub(crate) hints: Hints,
+    pub(crate) listener: Listener,
 }
 
 impl Store {
@@ -50,6 +55,8 @@ impl Store {
             view: View::open(directory.join("view.sqlite"))?,
             directory,
             clock,
+            hints: Hints::default(),
+            listener: Listener::default(),
         };
         store.catch_up()?;
         drop(lock);
@@ -65,6 +72,26 @@ impl Store {
         (self.clock)()
     }
 
+    /// Everything that is asked from now on is asked by them. By default it is the owner, who may hear everything.
+    pub fn set_listener(&mut self, listener: Listener) {
+        self.listener = match listener {
+            Listener::Person(person) => Listener::Person(people::name(person)),
+            owner => owner,
+        };
+    }
+
+    /// Does something for somebody else in between.
+    pub(crate) fn listening<T>(
+        &mut self,
+        listener: Listener,
+        what: impl FnOnce(&mut Store) -> Result<T>,
+    ) -> Result<T> {
+        let before = std::mem::replace(&mut self.listener, listener);
+        let done = what(self);
+        self.listener = before;
+        done
+    }
+
     /// The places in the log that can't be read. They are skipped, and stay in the files.
     pub fn damaged(&mut self) -> Result<Vec<String>> {
         self.read(|db| {
@@ -78,9 +105,11 @@ impl Store {
     pub(crate) fn read<T>(&mut self, query: impl Fn(&Connection) -> Result<T>) -> Result<T> {
         let _lock = lock(&self.directory)?;
         self.catch_up()?;
+        people::listen(&self.view.db, &self.listener)?;
         match query(&self.view.db) {
             Err(error) if error.is_broken_view() => {
                 self.rebuild()?;
+                people::listen(&self.view.db, &self.listener)?;
                 query(&self.view.db)
             }
             other => other,
@@ -93,6 +122,7 @@ impl Store {
         self.catch_up()?;
         self.log.repair(self.view.progress()?.1)?;
         self.catch_up()?;
+        people::listen(&self.view.db, &self.listener)?;
         Ok(Writer {
             store: self,
             _lock: lock,
@@ -105,6 +135,12 @@ impl Store {
             return Ok(None);
         };
         Ok(serde_json::from_slice(&bytes).ok())
+    }
+
+    /// Reads steps again, without those that were erased or that repeat a forgotten note.
+    pub(crate) fn recorded(&mut self, ids: &[u64], limit: usize) -> Result<Vec<Recorded>> {
+        let found = self.read(|db| trace::find(db, ids))?;
+        trace::tell(found, limit, |content| self.body(content))
     }
 
     /// Takes in what was written since the last call. The caller holds the lock.
@@ -250,15 +286,26 @@ impl Writer<'_> {
         self.store.now()
     }
 
+    pub fn hints(&self) -> &Hints {
+        &self.store.hints
+    }
+
+    pub fn store(&self) -> &Store {
+        self.store
+    }
+
+    pub fn recorded(&self, ids: &[u64]) -> Result<Vec<Recorded>> {
+        let found = trace::find(self.db(), ids)?;
+        trace::tell(found, usize::MAX, |content| self.store.body(content))
+    }
+
     /// Saves one event for good, and takes it in.
-    pub fn append(&mut self, draft: Draft) -> Result<Written> {
+    pub fn append(&mut self, mut draft: Draft) -> Result<Written> {
         let store = &mut *self.store;
         let at = store.now();
-        let mut redacted = false;
+        draft.clean();
         let content = match draft.body {
-            Some(mut body) => {
-                redacted = redact::value(&mut body.data);
-                shorten(&mut body.data);
+            Some(body) => {
                 let bytes = serde_json::to_vec(&body).map_err(std::io::Error::from)?;
                 let month = &clock::timestamp(at).to_string()[..7];
                 Some(store.contents.write(month, &bytes)?)
@@ -277,13 +324,17 @@ impl Writer<'_> {
             shown: draft.shown,
             held: draft.held,
             erased: draft.erased,
+            hint: draft.hint,
             version: MEMORY_VERSION.to_owned(),
             private: draft.private,
             content,
         };
         store.log.append(store.view.progress()?.1, &envelope)?;
         store.catch_up()?;
-        Ok(Written { id, redacted })
+        Ok(Written {
+            id,
+            redacted: draft.redacted == Some(true),
+        })
     }
 
     /// Clears away texts that belong to no event, as a crash can leave them behind.
@@ -305,7 +356,7 @@ impl Writer<'_> {
         };
         let there: bool = self
             .db()
-            .prepare_cached("SELECT count(*) FROM event WHERE id = ?1 AND content IS NOT NULL AND id NOT IN erased")?
+            .prepare_cached("SELECT count(*) FROM heard_event WHERE id = ?1 AND content IS NOT NULL AND id NOT IN erased")?
             .query_row([number], |row| row.get(0))?;
         if there {
             Ok(number)
@@ -324,7 +375,7 @@ pub(crate) fn floor(text: &str, at: usize) -> usize {
 }
 
 /// Cuts the middle out of texts that nobody will read whole.
-fn shorten(value: &mut serde_json::Value) {
+pub(crate) fn shorten(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::String(text) if text.len() > MOST_BYTES_OF_TEXT => {
             let half = MOST_BYTES_OF_TEXT / 2;

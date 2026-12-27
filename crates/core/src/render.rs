@@ -1,7 +1,7 @@
 //! Markdown files for people. They are made from the log, and never read back.
 //!
 //! The agent can open them too, so nothing goes in that it isn't given otherwise: no assumptions,
-//! nothing private, nothing withdrawn.
+//! nothing private, nothing withdrawn, nothing that belongs to one person.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -14,6 +14,7 @@ use crate::error::Result;
 use crate::event::Author;
 use crate::notes::{self, Note, NoteKind, Scope};
 use crate::obligations::{self, Obligation, ObligationKind};
+use crate::people::Listener;
 use crate::preferences::hash;
 use crate::store::Store;
 use crate::tasks::{self, Outcome, Status, StoredTask};
@@ -52,7 +53,10 @@ impl Store {
         let mut current = Vec::new();
         for project in projects {
             let folder = self.directory.join(FOLDER).join(name(project.as_deref()));
-            let texts = self.texts(project.as_deref())?;
+            // The agent can read them whoever it is talking with.
+            let texts = self.listening(Listener::Person(None), |store| {
+                store.texts(project.as_deref())
+            })?;
             for (file, text) in FILES.iter().zip(texts) {
                 told.extend(put(&folder.join(file), text)?);
             }
@@ -172,6 +176,9 @@ fn write_note(text: &mut String, note: &Note) {
     let _ = write!(text, "- Geçerli: {}'dan beri", day(note.updated_at));
     if let Some(condition) = &note.condition {
         let _ = write!(text, ", {condition}");
+    }
+    if let Some(when) = &note.when {
+        let _ = write!(text, "\n- Şundan önce hatırlatılır: `{when}`");
     }
     let by = match note.by {
         Author::User => "kullanıcı",

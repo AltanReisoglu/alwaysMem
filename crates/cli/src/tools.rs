@@ -41,6 +41,8 @@ pub struct Remember {
     reason: Option<String>,
     /// When or where it holds, if not always.
     condition: Option<String>,
+    /// Only for a `constraint` that goes with one kind of step: a piece of the command, such as `git push`, of the name of a tool, or of the path of a file that is written. Such a step is stopped once to tell you the constraint again.
+    when: Option<String>,
     /// Numbers of the steps in the history that show it, such as k-12.
     #[serde(default)]
     sources: Vec<Ref>,
@@ -53,6 +55,9 @@ pub struct Remember {
     /// True to keep it out of the files that people read.
     #[serde(default)]
     private: bool,
+    /// True to tell it to everybody. By default only the person you are talking with hears of it, if there are several.
+    #[serde(default)]
+    share: bool,
 }
 
 #[derive(Deserialize, schemars::JsonSchema)]
@@ -204,7 +209,7 @@ pub fn call(store: &mut Store, context: &Context, name: &str, input: Value) -> R
         "remember" => remember(store, context, read(input)?),
         "recall" => recall(store, context, read(input)?),
         "recent" => recent(store, context, read(input)?),
-        "update" => update(store, read(input)?),
+        "update" => update(store, context, read(input)?),
         "forget" => forget(store, read(input)?),
         "history" => history(store, context, read(input)?),
         "tasks" => tasks(store, context, read(input)?),
@@ -232,16 +237,20 @@ pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result
         tags: input.tags,
         reason: input.reason,
         condition: input.condition,
+        when: input.when,
         sources: input.sources,
         private: input.private,
+        share: input.share,
         ..NewNote::default()
     };
-    added(store.add(&context, Author::Agent, note)?)
+    let person = context.person.as_deref().filter(|_| !input.share);
+    added(store.add(&context, Author::Agent, note)?, person)
 }
 
-pub fn added(added: Added) -> Result<Reply> {
+/// `person` is the only one who gets to hear it.
+pub fn added(added: Added, person: Option<&str>) -> Result<Reply> {
     let id = added.id();
-    let (text, new) = match added {
+    let (mut text, new) = match added {
         Added::New { redacted, .. } if redacted => (
             format!(
                 "saved as {id}, without the secret in it: passwords and keys don't belong here"
@@ -251,6 +260,11 @@ pub fn added(added: Added) -> Result<Reply> {
         Added::New { .. } => (format!("saved as {id}"), true),
         Added::Existing(_) => (format!("already saved as {id}"), false),
     };
+    if let (true, Some(person)) = (new, person) {
+        text.push_str(&format!(
+            ". Only {person} gets to hear it, unless you `share` it"
+        ));
+    }
     Reply::new(text, json!({"id": id, "new": new}))
 }
 
@@ -268,7 +282,15 @@ fn notes(notes: Vec<Note>) -> Result<Reply> {
     Reply::new(show::notes(&notes), json!({"notes": notes}))
 }
 
-pub fn update(store: &mut Store, input: Update) -> Result<Reply> {
+/// Somebody else may hear what is written into something that isn't kept for this person.
+fn heard_by(context: &Context, belongs_to: &Option<String>) -> &'static str {
+    match (&context.person, belongs_to) {
+        (Some(_), None) => ". Everybody gets to hear it",
+        _ => "",
+    }
+}
+
+pub fn update(store: &mut Store, context: &Context, input: Update) -> Result<Reply> {
     let note = NewNote {
         text: input.text,
         reason: input.reason,
@@ -276,8 +298,9 @@ pub fn update(store: &mut Store, input: Update) -> Result<Reply> {
         ..NewNote::default()
     };
     let new = store.update(input.id, Author::Agent, note)?.id();
+    let heard = heard_by(context, &store.note(new)?.belongs_to);
     Reply::new(
-        format!("{new} takes the place of {}", input.id),
+        format!("{new} takes the place of {}{heard}", input.id),
         json!({"id": new, "replaces": input.id}),
     )
 }
@@ -318,7 +341,7 @@ pub fn change_task(store: &mut Store, context: &Context, input: ChangeTask) -> R
     if let Some(name) = input.unknown.keys().next() {
         return Err(format!(
             "a task has no field `{name}`. It has goal, purpose, next, items, requirements, proposals, questions, \
-             answered, tried, settings and closed"
+             answered, tried, settings, closed and share"
         )
         .into());
     }
@@ -327,6 +350,7 @@ pub fn change_task(store: &mut Store, context: &Context, input: ChangeTask) -> R
         Some(_) => format!("closed {}", task.id),
         None => format!("{} is up to date. Next: {}", task.id, task.task.next),
     };
+    let text = text + heard_by(context, &task.belongs_to);
     Reply::new(text, json!({"task": task}))
 }
 

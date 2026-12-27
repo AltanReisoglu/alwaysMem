@@ -4,7 +4,11 @@
 
 mod agent;
 pub mod clock;
+mod command;
+mod compile;
 mod content;
+mod doubts;
+mod effect;
 mod erase;
 mod error;
 mod event;
@@ -14,9 +18,12 @@ mod notes;
 mod obligations;
 pub mod ontology;
 mod packet;
+mod people;
 mod preferences;
 pub mod redact;
+mod reflex;
 mod render;
+mod rules;
 mod search;
 mod store;
 mod tasks;
@@ -24,6 +31,8 @@ mod trace;
 mod view;
 
 pub use agent::{Answer, Input, Moment};
+pub use compile::Hints;
+pub use effect::{Count, Effect, STEPS_AFTER};
 pub use erase::{ErasePlan, EraseRequest};
 pub use error::{Error, Result};
 pub use event::{Author, Context, Kind, Ref};
@@ -32,6 +41,9 @@ pub use obligations::{
     Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,
 };
 pub use packet::{DEFAULT_ROOM, describe_task};
+pub use people::Listener;
+pub use reflex::{Hint, Rule};
+pub use rules::Preference;
 pub use store::{MEMORY_VERSION, Store};
 pub use tasks::{Attempt, Closed, Item, Outcome, Status, StoredTask, Task, TaskChange};
 pub use trace::{Recorded, Step};

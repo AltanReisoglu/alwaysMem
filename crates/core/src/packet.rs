@@ -3,10 +3,13 @@
 //! It has a hard limit, and it says what it left out.
 
 use crate::clock::{day, local};
+use crate::compile::Told;
+use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Context, Ref};
 use crate::notes::{self, Note, NoteKind, Scope};
 use crate::obligations::{self, Due, Obligation};
+use crate::people::Listener;
 use crate::store::Store;
 use crate::tasks::{self, Outcome, Status, StoredTask};
 use crate::trace::{self, cut};
@@ -80,7 +83,12 @@ impl Builder {
 }
 
 impl Store {
-    pub(crate) fn packet(&mut self, context: &Context, room: Option<usize>) -> Result<Packet> {
+    pub(crate) fn packet(
+        &mut self,
+        context: &Context,
+        room: Option<usize>,
+        told: Option<&Told>,
+    ) -> Result<Packet> {
         let room = room.unwrap_or(DEFAULT_ROOM).max(LEAST_ROOM);
         let preferences = self.preferences()?;
         let now = self.now();
@@ -91,21 +99,32 @@ impl Store {
             // What the task says already needs no telling again.
             let after = tasks.first().map_or(0, |task| task.last_event);
             let mut statement = db.prepare_cached(
-                "SELECT id FROM event WHERE project IS ?1 AND id > ?2 AND kind IN ('message', 'after', 'end')
+                "SELECT id FROM heard_event WHERE project IS ?1 AND id > ?2 AND kind IN ('message', 'after', 'end')
                  ORDER BY id DESC LIMIT ?3",
             )?;
             let steps: Vec<u64> = statement
                 .query_map(rusqlite::params![project, after, MOST_STEPS], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
+            let mut notes = notes::latest(db, scope, MOST_NOTES)?;
+            mark(db, &mut notes)?;
             Ok((
                 obligations::due(db, scope, now)?,
                 obligations::all(db, scope, true)?,
                 tasks,
                 trace::unfinished(db, project)?,
                 steps,
-                notes::latest(db, scope, MOST_NOTES)?,
+                notes,
             ))
         })?;
+
+        // Whoever wakes up for nobody in particular has to know that somebody is waiting, but not for what.
+        let waiting = match context.person {
+            Some(_) => 0,
+            None => self.listening(Listener::Owner, |store| {
+                let all = store.read(|db| obligations::due(db, scope, now))?;
+                Ok(all.iter().filter(|due| due.belongs_to.is_some()).count())
+            })?,
+        };
 
         let introduction = INTRODUCTION.chars().count();
         let mut builder = Builder {
@@ -115,6 +134,12 @@ impl Store {
             shown: Vec::new(),
             held: Vec::new(),
         };
+
+        let lines = told.filter(|told| !told.text.is_empty()).map(|told| Line {
+            what: None,
+            text: told.text.clone(),
+        });
+        builder.section("Nothing is moving", lines.into_iter().collect(), 40, "");
 
         let rest = format!("Read {}", self.preferences_path().display());
         let lines = preferences.lines().map(|text| Line {
@@ -128,7 +153,15 @@ impl Store {
             .partition(|note| note.kind == NoteKind::Constraint);
         let lines = constraints.iter().map(|note| Line {
             what: Some(note.id),
-            text: format!("- {} {}", note.id, note.text),
+            text: match &note.when {
+                Some(when) => format!(
+                    "- {} {} (goes with `{when}`){}",
+                    note.id,
+                    note.text,
+                    doubts(note)
+                ),
+                None => format!("- {} {}{}", note.id, note.text, doubts(note)),
+            },
         });
         builder.section(
             "Constraints",
@@ -144,6 +177,14 @@ impl Store {
                 .filter(|obligation| !is_due(obligation.id))
                 .map(open_line),
         );
+        if waiting > 0 {
+            lines.push(Line {
+                what: None,
+                text: format!(
+                    "- {waiting} more are due that belong to one person each. Wake up with their `person` to hear them."
+                ),
+            });
+        }
         builder.section("What you owe", lines, 30, "Ask for the obligations");
 
         let mut lines = Vec::new();
@@ -216,13 +257,6 @@ impl Store {
             held: builder.held,
             due,
         })
-    }
-}
-
-pub(crate) fn doubts(note: &Note) -> String {
-    match note.reports.last() {
-        Some(problem) => format!(" (reported as wrong: {})", cut(problem, 150)),
-        None => String::new(),
     }
 }
 

@@ -10,6 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ontology::LinkKind;
+use crate::preferences::fnv;
+use crate::redact;
+use crate::reflex::Hint;
+use crate::store::shorten;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -198,6 +202,9 @@ pub struct Envelope {
     /// The events whose texts are to be gone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub erased: Vec<Ref>,
+    /// Why the agent was told something that it didn't ask for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Hint>,
     /// The version of the memory that the agent worked with, `s-1` and up. Only the gate will raise it.
     pub version: String,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -218,18 +225,31 @@ pub struct Context {
     /// The name of the agent, when several share a project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Who the agent is talking with, when there are several people: a name or a number that stays the same.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
 }
 
 impl Context {
     /// What keeps the steps of one run apart from those of others.
     pub(crate) fn run(&self) -> String {
         let part = |part: &Option<String>| part.clone().unwrap_or_default();
-        format!(
+        let mut run = format!(
             "{}\n{}\n{}",
             part(&self.project),
             part(&self.session),
             part(&self.agent)
-        )
+        );
+        if let Some(person) = &self.person {
+            run.push('\n');
+            run.push_str(person);
+        }
+        run
+    }
+
+    /// The same, in less room.
+    pub(crate) fn run_number(&self) -> i64 {
+        fnv(&self.run()).cast_signed()
     }
 }
 
@@ -251,8 +271,11 @@ pub(crate) struct Draft {
     pub shown: Vec<Ref>,
     pub held: Vec<Ref>,
     pub erased: Vec<Ref>,
+    pub hint: Option<Hint>,
     pub private: bool,
     pub body: Option<Body>,
+    /// Whether a secret was taken out of the text, once somebody has looked.
+    pub redacted: Option<bool>,
 }
 
 impl Draft {
@@ -266,8 +289,10 @@ impl Draft {
             shown: Vec::new(),
             held: Vec::new(),
             erased: Vec::new(),
+            hint: None,
             private: false,
             body: None,
+            redacted: None,
         }
     }
 
@@ -283,6 +308,20 @@ impl Draft {
             data,
         });
         self
+    }
+
+    /// Makes the data what it will be on the disk, and gives it.
+    pub fn clean(&mut self) -> &Value {
+        static NOTHING: Value = Value::Null;
+        let Some(body) = &mut self.body else {
+            self.redacted = Some(false);
+            return &NOTHING;
+        };
+        if self.redacted.is_none() {
+            self.redacted = Some(redact::value(&mut body.data));
+            shorten(&mut body.data);
+        }
+        &body.data
     }
 
     pub fn links(mut self, link: LinkKind, to: impl IntoIterator<Item = Ref>) -> Draft {

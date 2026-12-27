@@ -3,6 +3,7 @@
 mod hook;
 mod mcp;
 mod once;
+mod replay;
 mod show;
 mod tools;
 
@@ -12,8 +13,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use alwaysmem_core::{
-    Author, Context, EraseRequest, Input, JobState, Moment, NewNote, NoteKind, Ref, Scope, Store,
-    clock, ontology,
+    Author, Context, EraseRequest, Hints, Input, JobState, Listener, Moment, NewNote, NoteKind,
+    Ref, Rule, Scope, Store, clock, ontology,
 };
 use clap::{Parser, Subcommand, ValueEnum};
 use serde_json::{Value, json};
@@ -32,6 +33,10 @@ struct Arguments {
     /// The project [default: the Git repository or folder that we are in]
     #[arg(long, env = "ALWAYSMEM_PROJECT", global = true)]
     project: Option<String>,
+    /// Who an agent is talking with, if it talks with several people. Without it, agents only hear what is for
+    /// everybody, and you see everything
+    #[arg(long, env = "ALWAYSMEM_PERSON", global = true)]
+    person: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
@@ -46,6 +51,9 @@ enum Command {
         /// Why it was decided
         #[arg(short, long)]
         reason: Option<String>,
+        /// Tell a constraint again right before a step that does this, such as "git push"
+        #[arg(short, long)]
+        when: Option<String>,
         /// A word to find it by. Repeat it for more
         #[arg(short, long = "tag")]
         tags: Vec<String>,
@@ -55,6 +63,9 @@ enum Command {
         /// Keep it out of the files that are made for reading
         #[arg(long)]
         private: bool,
+        /// Tell it to everybody, and not just to `--person`
+        #[arg(long)]
+        share: bool,
     },
     /// Find notes of this project and global ones
     Search {
@@ -129,6 +140,13 @@ enum Command {
     Status,
     /// Show the kinds of things and links that the memory knows
     Ontology,
+    /// Show how often the memory spoke up on its own, and what came of it
+    Hints,
+    /// Show where the memory would have spoken up in a recorded run. It changes no memory
+    Replay {
+        /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
+        file: PathBuf,
+    },
     /// Tell the memory about a moment in an agent's life. Takes JSON on standard input, and answers with JSON
     Agent { moment: MomentArgument },
     /// Run one of the tools for agents. Takes its input as JSON, here or on standard input, and answers with JSON
@@ -186,16 +204,25 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     let open = || open(directory);
     // The hooks and `agent` answer even if the memory can't be opened.
     if matches!(arguments.command, Command::Hook) {
-        if let Some(answer) = hook::answer(open, arguments.project, &standard_input()?) {
+        if let Some(answer) = hook::answer(
+            open,
+            arguments.project,
+            arguments.person,
+            &standard_input()?,
+        ) {
             println!("{answer}");
         }
         return Ok(ExitCode::SUCCESS);
     }
     let project = arguments.project.or_else(|| project_at(None));
     match arguments.command {
-        Command::Agent { moment } => return agent(open, project, moment),
+        Command::Agent { moment } => return agent(open, project, arguments.person, moment),
         Command::Tools => {
             println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Replay { file } => {
+            replay::run(&file, hints()?)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Ontology => {
@@ -211,8 +238,16 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     }
     let context = Context {
         project,
+        person: arguments
+            .person
+            .filter(|person| !person.trim().is_empty())
+            .map(|person| person.trim().to_owned()),
         ..Context::default()
     };
+    let is_agent = matches!(arguments.command, Command::Tool { .. } | Command::Serve);
+    if is_agent || context.person.is_some() {
+        store.set_listener(Listener::Person(context.person.clone()));
+    }
     let scope = |all| {
         if all {
             Scope::Everything
@@ -226,9 +261,11 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             text,
             kind,
             reason,
+            when,
             tags,
             global,
             private,
+            share,
         } => {
             let note = NewNote {
                 text,
@@ -238,14 +275,19 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
                     KindArgument::Constraint => NoteKind::Constraint,
                 },
                 reason,
+                when,
                 tags,
                 private,
+                share,
                 ..NewNote::default()
             };
-            let everywhere = Context::default();
-            let context = if global { &everywhere } else { &context };
-            let added = store.add(context, Author::User, note)?;
-            println!("{}", tools::added(added)?.text);
+            let mut context = context;
+            if global {
+                context.project = None;
+            }
+            let person = context.person.as_deref().filter(|_| !share);
+            let added = store.add(&context, Author::User, note)?;
+            println!("{}", tools::added(added, person)?.text);
         }
         Command::Search { query, limit, all } => {
             println!("{}", show::notes(&store.search(&query, scope(all), limit)?));
@@ -324,6 +366,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             return erase(&mut store, &request, yes);
         }
         Command::Status => show_status(&mut store)?,
+        Command::Hints => println!("{}", show::effects(&store.effects()?)),
         Command::Tool { name, input } => {
             let input = match input {
                 Some(input) => input,
@@ -336,7 +379,11 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             mcp::serve(store, context)?;
             return Ok(status);
         }
-        Command::Hook | Command::Agent { .. } | Command::Tools | Command::Ontology => {
+        Command::Hook
+        | Command::Agent { .. }
+        | Command::Replay { .. }
+        | Command::Tools
+        | Command::Ontology => {
             unreachable!("they were handled above")
         }
     }
@@ -351,6 +398,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
 fn agent(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
+    person: Option<String>,
     moment: MomentArgument,
 ) -> Result<ExitCode> {
     let moment = match moment {
@@ -364,6 +412,7 @@ fn agent(
     let answer = || -> Result<Value> {
         let mut input: Input = serde_json::from_value(read_json(&text)?)?;
         input.project = input.project.or(project);
+        input.person = input.person.or(person);
         let mut store = open()?;
         let mut answer = serde_json::to_value(store.moment(moment, input)?)?;
         if matches!(moment, Moment::Wake | Moment::End) {
@@ -453,6 +502,12 @@ fn show_status(store: &mut Store) -> Result<()> {
     println!("open tasks: {}", store.open_tasks(Scope::Everything)?.len());
     println!("due: {}", store.due(Scope::Everything)?.0.len());
     println!("preferences: {}", store.preferences_path().display());
+    for rule in store.preferences_with_steps() {
+        match rule.problem {
+            None => println!("told again before `{}`: {}", rule.when, rule.text),
+            Some(problem) => println!("never told again: {}, because {problem}", rule.text),
+        }
+    }
     for (id, text) in store.suggestions()? {
         println!("an agent suggests ({id}): {text}");
     }
@@ -480,7 +535,31 @@ fn open(directory: Option<PathBuf>) -> Result<Store> {
         }
         Err(_) => clock::system(),
     };
-    Ok(Store::open_with(directory, clock)?)
+    let mut store = Store::open_with(directory, clock)?;
+    store.set_hints(hints()?);
+    Ok(store)
+}
+
+/// Some agents notice a part of this on their own, and comparing needs runs without hints.
+fn hints() -> Result<Hints> {
+    let mut hints = Hints::default();
+    if let Ok(number) = env::var("ALWAYSMEM_HIDE_ONE_IN") {
+        hints.hide_one_in = number
+            .parse()
+            .map_err(|_| "ALWAYSMEM_HIDE_ONE_IN has to be a number, and 0 hides nothing")?;
+    }
+    if let Ok(rules) = env::var("ALWAYSMEM_SKIP_HINTS") {
+        hints.skip = match rules.trim() {
+            "" => Vec::new(),
+            "all" => Rule::ALL.to_vec(),
+            rules => rules
+                .split(',')
+                .map(str::parse)
+                .collect::<std::result::Result<_, _>>()
+                .map_err(|error| format!("ALWAYSMEM_SKIP_HINTS: {error}"))?,
+        };
+    }
+    Ok(hints)
 }
 
 fn standard_input() -> Result<String> {

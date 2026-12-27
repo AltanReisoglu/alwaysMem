@@ -1,6 +1,8 @@
 //! How things look at a terminal and to a model.
 
-use alwaysmem_core::{Due, Note, Obligation, StoredTask, clock, describe_task};
+use alwaysmem_core::{
+    Count, Due, Effect, Note, Obligation, Rule, STEPS_AFTER, StoredTask, clock, describe_task,
+};
 
 pub fn notes(notes: &[Note]) -> String {
     if notes.is_empty() {
@@ -10,13 +12,18 @@ pub fn notes(notes: &[Note]) -> String {
         let project = note.project.as_deref().unwrap_or("global");
         let tags: String = note.tags.iter().map(|tag| format!(" #{tag}")).collect();
         let mut text = format!(
-            "[{}] {} {} {project}{tags}\n{}",
+            "[{}] {} {} {project}{tags}{}\n{}",
             note.id,
             clock::day(note.updated_at),
             note.kind.name(),
+            only_for(&note.belongs_to),
             note.text
         );
-        for (name, value) in [("holds", &note.condition), ("reason", &note.reason)] {
+        for (name, value) in [
+            ("holds", &note.condition),
+            ("told again before", &note.when),
+            ("reason", &note.reason),
+        ] {
             if let Some(value) = value {
                 text.push_str(&format!("\n{name}: {value}"));
             }
@@ -28,16 +35,34 @@ pub fn notes(notes: &[Note]) -> String {
         for problem in &note.reports {
             text.push_str(&format!("\nreported as wrong: {problem}"));
         }
+        if let Some(change) = &note.look_again {
+            text.push_str(&format!("\nlook again: {change}"));
+        }
         text
     };
     notes.iter().map(show_one).collect::<Vec<_>>().join("\n\n")
+}
+
+fn only_for(person: &Option<String>) -> String {
+    match person {
+        Some(person) => format!(" (only for {person})"),
+        None => String::new(),
+    }
 }
 
 pub fn tasks(tasks: &[StoredTask]) -> String {
     if tasks.is_empty() {
         return "no open tasks".to_owned();
     }
-    let show_one = |task: &StoredTask| describe_task(task).join("\n");
+    let show_one = |task: &StoredTask| {
+        let lines = describe_task(task);
+        format!(
+            "{}{}\n{}",
+            lines[0],
+            only_for(&task.belongs_to),
+            lines[1..].join("\n")
+        )
+    };
     tasks.iter().map(show_one).collect::<Vec<_>>().join("\n\n")
 }
 
@@ -50,9 +75,10 @@ pub fn due(due: &Due) -> String {
         .map(|key| format!(" (key {key:?})"))
         .unwrap_or_default();
     format!(
-        "{state} since {}: {id}{}{key}",
+        "{state} since {}: {id}{}{key}{}",
         clock::local(due.since),
-        due.what
+        due.what,
+        only_for(&due.belongs_to)
     )
 }
 
@@ -70,6 +96,7 @@ pub fn obligations(due_now: &[Due], open: &[Obligation]) -> String {
                 line.push_str(&format!(", {name} {value}"));
             }
         }
+        line.push_str(&only_for(&each.belongs_to));
         if let Some(schedule) = &what.schedule {
             line.push_str(&format!(
                 ", at {} {}",
@@ -84,4 +111,48 @@ pub fn obligations(due_now: &[Due], open: &[Obligation]) -> String {
     } else {
         lines.join("\n")
     }
+}
+
+pub fn effects(effects: &[Effect]) -> String {
+    let (rules, counted): (Vec<_>, Vec<_>) = effects
+        .iter()
+        .partition(|effect| effect.rule == Rule::Constraint);
+    let mut lines = Vec::new();
+    if !counted.is_empty() {
+        let went_on = |count: &Count| {
+            format!(
+                "{:>6}   {:>3} of {:<4}",
+                count.all, count.went_on, count.followed
+            )
+        };
+        lines.push("rule             told   went on       hidden   went on".to_owned());
+        lines.extend(counted.iter().map(|effect| {
+            let (told, held) = (went_on(&effect.told), went_on(&effect.held));
+            format!("{:<14} {told}   {held}", effect.rule.name())
+                .trim_end()
+                .to_owned()
+        }));
+        lines.push(format!(
+            "It went on if the same happened again within {STEPS_AFTER} steps. By chance alone both sides differ, so \
+             compare them once there are some dozens on each."
+        ));
+    }
+    for effect in rules {
+        let count = effect.told;
+        let mut line = format!(
+            "Rules that go with a step stopped one: {} times.",
+            count.all
+        );
+        if count.followed > 0 {
+            line.push_str(&format!(
+                " After {} of {} the agent ran it again right away, and else it did something first.",
+                count.went_on, count.followed
+            ));
+        }
+        lines.push(line);
+    }
+    if lines.is_empty() {
+        lines.push("the memory hasn't spoken up yet".to_owned());
+    }
+    lines.join("\n")
 }

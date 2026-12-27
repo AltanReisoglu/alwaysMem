@@ -14,6 +14,8 @@ fn program(data: &Path, project: &Path) -> Command {
         .env_remove("CLAUDE_PROJECT_DIR")
         .env_remove("ALWAYSMEM_PROJECT")
         .env_remove("ALWAYSMEM_NOW")
+        .env_remove("ALWAYSMEM_SKIP_HINTS")
+        .env("ALWAYSMEM_HIDE_ONE_IN", "0")
         .current_dir(project);
     command
 }
@@ -610,17 +612,149 @@ fn answers_the_hooks_of_claude_code() {
     assert!(answer.get("hookSpecificOutput").is_none());
 }
 
+#[test]
+fn tells_claude_code_that_it_is_stuck() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let failed = json!({"hook_event_name": "PostToolUseFailure", "session_id": "a", "tool_name": "Bash",
+        "tool_input": {"command": "curl localhost:5433", "description": "Try it"},
+        "error": "Exit code 7\ncurl: (7) Failed to connect to localhost port 5433"});
+    let hook = |skip: &str| {
+        let mut child = program(data.path(), project.path())
+            .arg("hook")
+            .env("ALWAYSMEM_SKIP_HINTS", skip)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{failed}").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    assert_eq!(hook(""), "");
+    assert_eq!(hook("all"), "");
+    assert_eq!(hook("same_step, same_result,same_error"), "");
+    assert!(
+        hook("same_errors").contains("is no rule"),
+        "a mistake is told, and stops nothing"
+    );
+    let answer: Value = serde_json::from_str(&hook("")).unwrap();
+    let context = answer["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        context.contains("failed 4 times in the same way"),
+        "{context}"
+    );
+    let effects = run(data.path(), project.path(), &["hints"]).unwrap();
+    assert!(
+        effects.contains("same_step           1     0 of 0           0     0 of 0"),
+        "{effects}"
+    );
+}
+
+#[test]
+fn a_rule_stops_claude_code_once() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let add = |arguments: &[&str]| {
+        let mut all = vec!["add", "Önce testleri çalıştır."];
+        all.extend(arguments);
+        run(data.path(), project.path(), &all)
+    };
+    let wrong = add(&["--when", "git push"]).unwrap_err();
+    assert!(wrong.contains("`constraint`"), "{wrong}");
+    add(&["--kind", "constraint", "--when", "git push"]).unwrap();
+    std::fs::write(data.path().join("preferences.md"), "- Sor. [when: git]\n").unwrap();
+    let status = run(data.path(), project.path(), &["status"]).unwrap();
+    assert!(status.contains("never told again: Sor."), "{status}");
+
+    let hook = |now: u64| {
+        let event = json!({"hook_event_name": "PreToolUse", "session_id": "a", "cwd": project.path(),
+            "tool_name": "Bash", "tool_input": {"command": "git push"}, "tool_use_id": now.to_string()});
+        let mut child = program(data.path(), project.path())
+            .arg("hook")
+            .env("ALWAYSMEM_NOW", now.to_string())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        write!(child.stdin.take().unwrap(), "{event}").unwrap();
+        String::from_utf8(child.wait_with_output().unwrap().stdout).unwrap()
+    };
+    let stopped: Value = serde_json::from_str(&hook(1_796_104_800_000)).unwrap();
+    let output = &stopped["hookSpecificOutput"];
+    assert_eq!(output["permissionDecision"], "deny");
+    let reason = output["permissionDecisionReason"].as_str().unwrap();
+    assert!(reason.contains("Önce testleri çalıştır."), "{reason}");
+    assert_eq!(hook(1_796_104_805_000), "");
+}
+
+#[test]
+fn replays_a_recorded_run() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let mut lines = Vec::new();
+    for number in 0..2 {
+        let id = format!("t{number}");
+        lines.push(
+            json!({"type": "assistant", "sessionId": "s", "cwd": "/p", "message": {"content": [
+            {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "./deploy.sh"}}]}}),
+        );
+        lines.push(json!({"type": "user", "sessionId": "s", "cwd": "/p", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": true, "content": "fatal: no such host"}]}}));
+    }
+    let transcript = project.path().join("transcript.jsonl");
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&transcript, format!("{text}no json\n")).unwrap();
+    let shown = run(
+        data.path(),
+        project.path(),
+        &["replay", transcript.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(
+        shown.contains("s step 2: same_step (2 times)")
+            && shown.contains("fatal: no such host")
+            && shown.contains("1 runs with 2 steps, 1 lines skipped"),
+        "{shown}"
+    );
+
+    let step = json!({"moment": "after", "session": "x", "tool": "ls", "input": {}, "output": "a", "ok": true});
+    std::fs::write(&transcript, format!("{step}\n{step}\n{step}\n")).unwrap();
+    let shown = run(
+        data.path(),
+        project.path(),
+        &["replay", transcript.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(shown.contains("x step 3: same_result (3 times)"), "{shown}");
+    assert_eq!(
+        std::fs::read_dir(data.path()).unwrap().count(),
+        0,
+        "it has a memory of its own"
+    );
+}
+
 /// The agent that people are shown in the README.
 #[test]
 fn the_example_in_python_works() {
-    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python");
-    let test = Command::new("python3")
-        .arg("test_agent.py")
-        .current_dir(folder)
+    python("examples/python", "test_agent.py");
+}
+
+#[test]
+fn the_plugin_for_hermes_works() {
+    python("connectors/hermes", "test_alwaysmem.py");
+}
+
+fn python(folder: &str, test: &str) {
+    let output = Command::new("python3")
+        .arg(test)
+        .current_dir(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../..")
+                .join(folder),
+        )
         .env("ALWAYSMEM", env!("CARGO_BIN_EXE_alwaysmem"))
         .env("PYTHONDONTWRITEBYTECODE", "1")
-        .output();
-    let output = test.expect("this test needs python3");
+        .output()
+        .expect("this test needs python3");
     assert!(
         output.status.success(),
         "{}",

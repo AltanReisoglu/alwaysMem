@@ -5,17 +5,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::clock::local;
+use crate::compile::{MOST_NOTES, show};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Draft, Kind, Ref};
-use crate::notes::{self, Note, Scope};
 use crate::obligations::{self, Begin};
-use crate::packet::doubts;
+use crate::people::{self, Listener};
+use crate::reflex::{self, Act, Hint, Outcome};
 use crate::store::Store;
 use crate::trace::{self, Step};
-
-const MOST_NOTES: usize = 5;
-/// Longer notes are cut here, since this goes into the context without anyone asking for it.
-const MOST_CHARACTERS: usize = 600;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Moment {
@@ -34,6 +31,9 @@ pub struct Input {
     pub project: Option<String>,
     pub session: Option<String>,
     pub agent: Option<String>,
+    /// Who the agent is talking with, if it talks with several people: a name or a number that stays the same. What it
+    /// learns from one of them is told to nobody else.
+    pub person: Option<String>,
     /// `message`: what the user wrote. `end`: what the agent answered.
     pub text: Option<String>,
     pub tool: Option<String>,
@@ -41,13 +41,14 @@ pub struct Input {
     pub call: Option<String>,
     /// The key of a job that must not happen twice.
     pub key: Option<String>,
-    /// `before`: the step can't be a job, whatever it names. Reading or editing a file is like that.
+    /// The step does nothing outside of the project, whatever it names, so it can't be a job. Reading or editing a
+    /// file is like that.
     pub harmless: bool,
     pub input: Value,
     pub output: Value,
     /// Whether the step went well.
     pub ok: Option<bool>,
-    /// Files that the step read or wrote.
+    /// Files that the step reads or writes.
     pub reads: Vec<String>,
     pub writes: Vec<String>,
     pub task: Option<Ref>,
@@ -66,6 +67,9 @@ pub struct Answer {
     /// Why not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Why there is something in `context` that nobody asked for. It is also here if it was kept back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Hint>,
     /// The number under which the moment was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<Ref>,
@@ -73,11 +77,25 @@ pub struct Answer {
 
 impl Store {
     pub fn moment(&mut self, moment: Moment, input: Input) -> Result<Answer> {
+        let person = people::name(input.person.clone());
+        self.listening(Listener::Person(person.clone()), |store| {
+            store.moment_for(person, moment, input)
+        })
+    }
+
+    fn moment_for(
+        &mut self,
+        person: Option<String>,
+        moment: Moment,
+        input: Input,
+    ) -> Result<Answer> {
         let context = Context {
             project: input.project,
             session: input.session,
             agent: input.agent,
+            person,
         };
+        let run = context.run_number();
         let mut step = Step {
             tool: input.tool,
             call: input.call,
@@ -89,19 +107,32 @@ impl Store {
             writes: input.writes,
             task: input.task,
             source: input.source,
+            harmless: input.harmless,
+            is_foreign: false,
         };
         let mut answer = Answer {
             context: String::new(),
             allow: true,
             reason: None,
+            hint: None,
             event: None,
         };
         let id = match moment {
             Moment::Wake => {
-                let packet = self.packet(&context, input.room)?;
+                let told = if step.source.as_deref() == Some("compact") {
+                    let mut writer = self.write()?;
+                    let found = reflex::after_cut(writer.db(), run)?;
+                    writer.tell(run, &context, found.into_iter().collect())?
+                } else {
+                    None
+                };
+                let packet = self.packet(&context, input.room, told.as_ref())?;
                 let mut draft = Draft::new(Kind::Wake, Author::Code).body(&context, &step);
                 draft.shown = packet.shown;
                 draft.held = packet.held;
+                if let Some(told) = told {
+                    answer.hint = Some(draft.telling(told));
+                }
                 answer.context = packet.text;
                 let mut writer = self.write()?;
                 let id = writer.append(draft)?.id;
@@ -132,9 +163,14 @@ impl Store {
                 }
                 let mut writer = self.write()?;
                 let project = context.project.as_deref();
-                if step.key.is_none() && !input.harmless {
-                    step.key =
-                        obligations::key_for(writer.db(), project, &step.input, writer.now())?;
+                if let Some(key) = &step.key {
+                    obligations::check_owner(writer.db(), key)?;
+                } else if !input.harmless
+                    && let Some((key, is_foreign)) =
+                        obligations::key_for(writer.db(), project, &step.input, writer.now())?
+                {
+                    step.key = Some(key);
+                    step.is_foreign = is_foreign;
                 }
                 let stopped = match &step.key {
                     Some(key) => match obligations::check(&writer, project, key)? {
@@ -146,6 +182,16 @@ impl Store {
                             step.key = Some(job.key);
                             None
                         }
+                        Begin::Done(job) if step.is_foreign => Some(format!(
+                            "This was done already, at {}, so alwaysmem stopped it. It belongs to somebody else, so \
+                             only the owner of this memory can open it again.",
+                            local(job.at)
+                        )),
+                        Begin::Unknown(job) if step.is_foreign => Some(format!(
+                            "This began at {} for somebody else and nobody knows what came of it, so alwaysmem stopped \
+                             it. It may be running still.",
+                            local(job.at)
+                        )),
                         Begin::Done(job) => Some(format!(
                             "This was done already, at {} (key {:?}), so alwaysmem stopped it. If the user wants it once \
                              more, they can run: alwaysmem job {:?} not-done",
@@ -163,32 +209,63 @@ impl Store {
                     },
                     None => None,
                 };
-                if let Some(reason) = stopped {
+                let rules = match stopped {
+                    Some(_) => None,
+                    None => writer.remind(&context, &step)?,
+                };
+                if stopped.is_some() || rules.is_some() {
                     // It never ran, so it can't settle the job.
                     step.key = None;
-                    step.text = Some(format!("stopped: {reason}"));
+                    step.text = stopped
+                        .as_ref()
+                        .map(|reason| format!("stopped: {reason}"))
+                        .or(Some("stopped once, to repeat a rule".to_owned()));
                     let mut draft = Draft::new(Kind::After, Author::Code).body(&context, &step);
                     draft.ok = Some(false);
                     answer.allow = false;
-                    answer.reason = Some(reason);
+                    answer.reason = stopped;
+                    if let Some(rules) = rules {
+                        answer.reason = Some(rules.text.clone());
+                        draft.shown = rules.hint.about.clone();
+                        answer.hint = Some(draft.telling(rules));
+                    }
                     writer.append(draft)?.id
                 } else {
-                    let draft = Draft::new(Kind::Before, Author::Agent).body(&context, &step);
+                    let mut draft = Draft::new(Kind::Before, Author::Agent).body(&context, &step);
+                    let act = Act::of(draft.clean());
+                    let found = reflex::before_step(writer.db(), run, project, &act)?;
+                    if let Some(told) = writer.tell(run, &context, found)? {
+                        answer.context = told.text.clone();
+                        answer.hint = Some(draft.telling(told));
+                    }
                     writer.append(draft)?.id
                 }
             }
             Moment::After => {
                 let mut writer = self.write()?;
-                let started = trace::open_job(writer.db(), &context.run(), &step)?;
-                if let (Some(key), None, Some(true)) = (&started, &step.key, input.ok) {
+                let started = trace::open_step(writer.db(), &context.run(), &step)?;
+                let (job, act) = started.map_or((None, None), |started| (started.job, started.act));
+                if let (Some(key), None) = (&job, &step.key) {
+                    let known =
+                        obligations::heard_job(writer.db(), context.project.as_deref(), key)?;
+                    step.is_foreign = known.is_some_and(|job| job.is_foreign);
+                }
+                if step.is_foreign {
+                    answer.context = "alwaysmem took this step for a job that somebody else asked for, and that \
+                                      must not happen twice. If the step did something else, tell the owner of this \
+                                      memory."
+                        .to_owned();
+                } else if let (Some(key), None, Some(true)) = (&job, &step.key, input.ok) {
                     // The command gave the job away, and that can be wrong.
                     answer.context = format!(
                         "alwaysmem now holds the job with the key {key:?} as done, because of this step. If the step \
                          did something else, tell the user, who can open it again with: alwaysmem job {key:?} not-done"
                     );
                 }
-                step.key = started.or(step.key);
-                if let (Some(key), Some(false) | None) = (&step.key, input.ok) {
+                step.key = job.or(step.key);
+                if let (Some(key), Some(false) | None, false) =
+                    (&step.key, input.ok, step.is_foreign)
+                {
                     answer.context = format!(
                         "The job with the key {key:?} ended without saying that it went well, so alwaysmem holds it as \
                          unknown. Find out whether it happened, and then finish the key as done or not_done."
@@ -196,6 +273,16 @@ impl Store {
                 }
                 let mut draft = Draft::new(Kind::After, Author::Tool).body(&context, &step);
                 draft.ok = input.ok;
+                if answer.context.is_empty() {
+                    let data = draft.clean();
+                    let act = Act::ended(data, act);
+                    let outcome = Outcome::of(&act, data, input.ok);
+                    let found = reflex::after_step(writer.db(), run, &act, &outcome)?;
+                    if let Some(told) = writer.tell(run, &context, found)? {
+                        answer.context = told.text.clone();
+                        answer.hint = Some(draft.telling(told));
+                    }
+                }
                 writer.append(draft)?.id
             }
             Moment::End => {
@@ -206,39 +293,4 @@ impl Store {
         answer.event = Some(Ref::Event(id));
         Ok(answer)
     }
-
-    /// Notes that match, without those that this run has in its context already.
-    fn unseen(&mut self, context: &Context, query: &str) -> Result<Vec<Note>> {
-        let run = context.run();
-        self.read(|db| {
-            let scope = Scope::Project(context.project.as_deref());
-            let mut found = notes::search_notes(db, query, scope, 4 * MOST_NOTES)?;
-            let mut statement =
-                db.prepare_cached("SELECT count(*) FROM shown WHERE run = ?1 AND what = ?2")?;
-            let mut kept = Vec::new();
-            for note in found.drain(..) {
-                let seen: bool =
-                    statement.query_row([&run, &note.id.to_string()], |row| row.get(0))?;
-                if !seen {
-                    kept.push(note);
-                }
-            }
-            Ok(kept)
-        })
-    }
-}
-
-fn show(note: &Note) -> String {
-    let mut text = note.text.clone();
-    if let Some((end, _)) = text.char_indices().nth(MOST_CHARACTERS) {
-        text.truncate(end);
-        text.push_str("… (recall it for the rest)");
-    }
-    format!(
-        "\n[{}] {} {}{}",
-        note.id,
-        crate::clock::day(note.updated_at),
-        text,
-        doubts(note)
-    )
 }

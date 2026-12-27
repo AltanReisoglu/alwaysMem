@@ -51,9 +51,10 @@ struct Event {
 pub fn answer(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
+    person: Option<String>,
     input: &str,
 ) -> Option<String> {
-    match try_answer(open, project, input) {
+    match try_answer(open, project, person, input) {
         Ok(answer) => answer.map(|answer| answer.to_string()),
         Err(error) => Some(
             json!({"systemMessage": format!("alwaysmem: the memory isn't working, so this goes on without it: {error}")})
@@ -65,6 +66,7 @@ pub fn answer(
 fn try_answer(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
+    person: Option<String>,
     input: &str,
 ) -> Result<Option<Value>> {
     let event: Event = serde_json::from_str(input)?;
@@ -73,6 +75,7 @@ fn try_answer(
         project: project.or_else(|| project_at(event.cwd.map(Into::into))),
         session: event.session_id,
         agent: event.agent_id,
+        person,
         ..Input::default()
     };
     let moment = match name.as_str() {
@@ -94,26 +97,22 @@ fn try_answer(
             if tool.contains("alwaysmem__") {
                 return Ok(None); // The memory doesn't need to remember itself.
             }
-            if name != "PreToolUse" {
+            let is_over = name != "PreToolUse";
+            input = Input {
+                project: input.project,
+                session: input.session,
+                agent: input.agent,
+                person: input.person,
+                call: event.tool_use_id,
+                ..tool_step(&tool, &event.tool_input, is_over)
+            };
+            if is_over {
                 input.ok = Some(name == "PostToolUse");
                 input.output = match event.error {
                     Some(error) => Value::from(error),
                     None => event.tool_response,
                 };
-                let path = ["file_path", "notebook_path"]
-                    .iter()
-                    .find_map(|field| event.tool_input[field].as_str())
-                    .map(str::to_owned);
-                match tool.as_str() {
-                    "Read" => input.reads.extend(path),
-                    "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => input.writes.extend(path),
-                    _ => {}
-                }
             }
-            input.harmless = HARMLESS.contains(&tool.as_str());
-            input.tool = Some(tool);
-            input.input = event.tool_input;
-            input.call = event.tool_use_id;
             if name == "PreToolUse" {
                 Moment::Before
             } else {
@@ -145,4 +144,25 @@ fn try_answer(
     }
     let is_empty = output.as_object().is_none_or(|fields| fields.is_empty());
     Ok((!is_empty).then_some(output))
+}
+
+/// What a tool of Claude Code does, before it runs or once it is over.
+pub fn tool_step(tool: &str, input: &Value, is_over: bool) -> Input {
+    let mut step = Input {
+        // What a subagent did in the end can be anything.
+        harmless: HARMLESS.contains(&tool) && !(is_over && matches!(tool, "Agent" | "Task")),
+        tool: Some(tool.to_owned()),
+        input: input.clone(),
+        ..Input::default()
+    };
+    let path = ["file_path", "notebook_path"]
+        .iter()
+        .find_map(|field| input[field].as_str())
+        .map(str::to_owned);
+    match tool {
+        "Read" => step.reads.extend(path),
+        "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => step.writes.extend(path),
+        _ => {}
+    }
+    step
 }

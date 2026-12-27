@@ -71,6 +71,12 @@ class AgentTest(unittest.TestCase):
         self.assertTrue(broken.before("ls").allow)
         self.assertFalse(broken.before("mail", key="a").allow)
 
+    def test_keeps_people_apart(self):
+        ali, veli = (Memory(project="my-bot", person=name) for name in ("ali", "veli"))
+        self.assertNotIn("error", ali.tool("remember", text="The surprise party is on Friday"))
+        self.assertIn("Friday", ali.message("When is the party?"))
+        self.assertNotIn("Friday", veli.message("When is the party?") + veli.wake())
+
 
 if __name__ == "__main__":
     unittest.main()

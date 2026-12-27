@@ -1,0 +1,116 @@
+//! What speaks against a note: somebody said that it is wrong, or a file that it rests on has changed since.
+//! Such a note is still told, together with the doubt.
+
+use std::fs;
+use std::io;
+use std::path::Path;
+use std::time::UNIX_EPOCH;
+
+use rusqlite::{Connection, params};
+
+use crate::clock::local;
+use crate::error::Result;
+use crate::event::Ref;
+use crate::notes::Note;
+use crate::trace::cut;
+
+/// In milliseconds. The clock of a file and ours can differ by a bit.
+const TOLERANCE: u64 = 2_000;
+
+pub(crate) fn doubts(note: &Note) -> String {
+    let mut text = String::new();
+    if let Some(problem) = note.reports.last() {
+        text.push_str(&format!(" (reported as wrong: {})", cut(problem, 150)));
+    }
+    if let Some(change) = &note.look_again {
+        text.push_str(&format!(" (look again: {change})"));
+    }
+    text
+}
+
+/// Marks the notes whose files have changed.
+pub(crate) fn mark(db: &Connection, notes: &mut [Note]) -> Result<()> {
+    for note in notes {
+        note.look_again = change(db, note)?;
+    }
+    Ok(())
+}
+
+/// The first change of a file that the note rests on.
+fn change(db: &Connection, note: &Note) -> Result<Option<String>> {
+    let Ref::Note(id) = note.id else {
+        return Ok(None);
+    };
+    for source in &note.sources {
+        let mut statement = db.prepare_cached(
+            "SELECT target FROM link WHERE origin = ?1 AND kind IN ('read', 'wrote')",
+        )?;
+        let files = statement.query_map([source.to_string()], |row| row.get(0))?;
+        let files: Vec<String> = files.collect::<rusqlite::Result<_>>()?;
+        for file in files {
+            let path = file.strip_prefix("file:").unwrap_or(&file);
+            if let Some(change) = change_of(db, id, *source, &file, path)? {
+                return Ok(Some(format!("{path} {change}")));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn change_of(
+    db: &Connection,
+    note: u64,
+    source: Ref,
+    file: &str,
+    path: &str,
+) -> Result<Option<String>> {
+    let Ref::Event(source) = source else {
+        return Ok(None);
+    };
+    // Whoever saw the source also knows what they did to the file until they wrote the note.
+    let (seen, at): (u64, u64) = db
+        .prepare_cached(
+            "SELECT event.id, event.at FROM link
+             JOIN event ON event.id = CAST(substr(link.origin, 3) AS INTEGER)
+             JOIN event AS source ON source.id = ?1
+             WHERE link.target = ?2 AND link.kind IN ('read', 'wrote') AND event.ok IS NOT 0
+             AND event.session IS source.session AND event.agent IS source.agent
+             AND event.id >= source.id AND event.id <= (SELECT event FROM note WHERE id = ?3)
+             UNION SELECT id, at FROM event WHERE id = ?1
+             ORDER BY 1 DESC LIMIT 1",
+        )?
+        .query_row(params![source, file, note], |row| {
+            Ok((row.get(0)?, row.get(1)?))
+        })?;
+    let later: Option<u64> = db
+        .prepare_cached(
+            "SELECT max(event.id) FROM link JOIN event ON event.id = CAST(substr(link.origin, 3) AS INTEGER)
+             WHERE link.target = ?1 AND link.kind = 'wrote' AND event.ok IS NOT 0 AND event.id > ?2",
+        )?
+        .query_row(params![file, seen], |row| row.get(0))?;
+    if let Some(later) = later {
+        return Ok(Some(format!("was changed since, in k-{later}")));
+    }
+    // Somebody else can have changed it too, such as the user in an editor.
+    let path = Path::new(path);
+    if !path.is_absolute() {
+        return Ok(None);
+    }
+    match fs::metadata(path) {
+        Ok(found) if found.is_file() => {
+            let changed = found.modified().ok();
+            let changed = changed.and_then(|time| time.duration_since(UNIX_EPOCH).ok());
+            let changed = changed.map_or(0, |time| time.as_millis() as u64);
+            Ok((changed > at + TOLERANCE)
+                .then(|| format!("was changed since, on {}", local(changed))))
+        }
+        // On another computer even the folder is missing, and that says nothing.
+        Err(error)
+            if error.kind() == io::ErrorKind::NotFound
+                && path.parent().is_some_and(Path::is_dir) =>
+        {
+            Ok(Some("is gone".to_owned()))
+        }
+        _ => Ok(None),
+    }
+}

@@ -23,9 +23,10 @@ class Answer:
 
 
 class Memory:
-    def __init__(self, project=None, session=None, agent=None, program=None):
+    def __init__(self, project=None, session=None, agent=None, person=None, program=None):
+        """If the agent talks with several people, make one of these for each `person`: a name that stays the same."""
         self.program = program or os.environ.get("ALWAYSMEM", "alwaysmem")
-        self.who = {"project": project, "session": session, "agent": agent}
+        self.who = {"project": project, "session": session, "agent": agent, "person": person}
 
     def wake(self, **more):
         """Call this when the agent starts, and after its context was cut."""
@@ -54,8 +55,9 @@ class Memory:
     def tool(self, name, **input):
         """Runs one of them. An error comes back as text, so that the model can read it."""
         arguments = ["tool", name]
-        if self.who["project"]:
-            arguments += ["--project", self.who["project"]]
+        for option in ("project", "person"):
+            if self.who[option]:
+                arguments += [f"--{option}", self.who[option]]
         result = self._run(arguments, input)
         return json.loads(result.stdout) if result.returncode == 0 else {"error": result.stderr.strip()}
 
