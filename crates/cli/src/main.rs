@@ -2,6 +2,7 @@
 
 mod exam;
 mod hook;
+mod http;
 mod mcp;
 mod model;
 mod once;
@@ -12,6 +13,7 @@ mod watch;
 
 use std::env;
 use std::io::{self, Read, Write};
+use std::net::IpAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -177,6 +179,15 @@ enum Command {
     Tools,
     /// Serve the tools over MCP, on standard input and output
     Serve,
+    /// Serve `agent` and `tool` over HTTP, for agents that can't start a program. Whoever asks needs the key in the
+    /// folder of the memory
+    Http {
+        #[arg(long, default_value_t = 7077)]
+        port: u16,
+        /// By default only this computer can ask. A container needs another address, such as 0.0.0.0
+        #[arg(long, default_value = "127.0.0.1")]
+        address: IpAddr,
+    },
     /// Answer a hook of Claude Code
     Hook,
 }
@@ -264,7 +275,25 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     }
     let project = arguments.project.or_else(|| project_at(None));
     match arguments.command {
-        Command::Agent { moment } => return agent(open, project, arguments.person, moment),
+        Command::Agent { moment } => {
+            let moment = match moment {
+                MomentArgument::Wake => Moment::Wake,
+                MomentArgument::Message => Moment::Message,
+                MomentArgument::Before => Moment::Before,
+                MomentArgument::After => Moment::After,
+                MomentArgument::End => Moment::End,
+            };
+            let text = standard_input()?;
+            let (answer, error) = answer(open, project, arguments.person, moment, &text);
+            println!("{answer}");
+            return error.map_or(Ok(ExitCode::SUCCESS), Err);
+        }
+        Command::Http { port, address } => {
+            // Whoever asks is served from the same folder, whatever happens to the variables in the meantime.
+            let directory = open()?.directory().to_owned();
+            http::serve(&directory, address, port)?;
+            return Ok(ExitCode::SUCCESS);
+        }
         Command::Tools => {
             println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
             return Ok(ExitCode::SUCCESS);
@@ -434,6 +463,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             return Ok(status);
         }
         Command::Hook
+        | Command::Http { .. }
         | Command::Agent { .. }
         | Command::Replay(_)
         | Command::Exam(_)
@@ -448,24 +478,17 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
     Ok(status)
 }
 
-/// Answers an agent. It always gets JSON, and it may always go on, unless we can't tell
-/// whether a job with a key was done before.
-fn agent(
+/// Answers an agent. It always gets JSON, and it may always go on, unless we can't tell whether a job with a key was
+/// done before. If something went wrong, that comes with it.
+fn answer(
     open: impl FnOnce() -> Result<Store>,
     project: Option<String>,
     person: Option<String>,
-    moment: MomentArgument,
-) -> Result<ExitCode> {
-    let moment = match moment {
-        MomentArgument::Wake => Moment::Wake,
-        MomentArgument::Message => Moment::Message,
-        MomentArgument::Before => Moment::Before,
-        MomentArgument::After => Moment::After,
-        MomentArgument::End => Moment::End,
-    };
-    let text = standard_input()?;
+    moment: Moment,
+    text: &str,
+) -> (Value, Option<Box<dyn std::error::Error>>) {
     let answer = || -> Result<Value> {
-        let mut input: Input = serde_json::from_value(read_json(&text)?)?;
+        let mut input: Input = serde_json::from_value(read_json(text)?)?;
         input.project = input.project.or(project);
         input.person = input.person.or(person);
         let mut store = open()?;
@@ -481,10 +504,7 @@ fn agent(
         Ok(answer)
     };
     match answer() {
-        Ok(answer) => {
-            println!("{answer}");
-            Ok(ExitCode::SUCCESS)
-        }
+        Ok(answer) => (answer, None),
         Err(error) => {
             let has_key = moment == Moment::Before && text.contains("\"key\"");
             let mut answer = json!({"context": "", "allow": !has_key, "error": error.to_string()});
@@ -493,8 +513,7 @@ fn agent(
                     "the memory can't tell whether this job was done before, so don't do it now"
                         .into();
             }
-            println!("{answer}");
-            Err(error)
+            (answer, Some(error))
         }
     }
 }

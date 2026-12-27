@@ -227,7 +227,7 @@ fn lock(directory: &Path) -> Result<Option<File>> {
 }
 
 fn start(directory: &Path) -> Result<()> {
-    Command::new(env::current_exe()?)
+    let mut child = Command::new(env::current_exe()?)
         .arg("--dir")
         .arg(directory)
         .args(["watch", "run"])
@@ -238,6 +238,8 @@ fn start(directory: &Path) -> Result<()> {
         // Whoever ends the hook doesn't end this.
         .process_group(0)
         .spawn()?;
+    // A server lives longer than it, and has to notice that it ended.
+    thread::spawn(move || child.wait());
     Ok(())
 }
 
