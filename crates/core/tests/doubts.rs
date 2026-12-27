@@ -6,7 +6,9 @@ use std::fs::{self, File};
 use std::path::Path;
 use std::time::{Duration, UNIX_EPOCH};
 
-use alwaysmem_core::{Added, Author, Moment, NewNote, NoteKind, Ref};
+use alwaysmem_core::{
+    Added, Author, Context, ELSEWHERE, Listener, Moment, NewNote, NoteKind, Ref, Scope,
+};
 use common::*;
 use serde_json::json;
 
@@ -142,4 +144,41 @@ fn a_rule_that_may_be_out_of_date_says_so() {
     let answer = it.store.moment(Moment::Before, input(step)).unwrap();
     let reason = answer.reason.unwrap();
     assert!(reason.contains("(look again: "), "{reason}");
+}
+
+/// Mert named the number, and the note was for everybody. The agent that woke up for Ayşe looked for its source, found
+/// nothing, reported the note as made up and sent no report.
+#[test]
+fn a_note_from_a_talk_with_somebody_else_says_so() {
+    let mut it = Fixture::new();
+    let said = json!({"text": "Bugünün cirosu 4.310 lira.", "person": "Mert"});
+    it.store.moment(Moment::Message, input(said)).unwrap();
+    let talk = Context {
+        person: Some("Mert".to_owned()),
+        ..project()
+    };
+    for (text, share) in [("Ciro 4.310 lira.", true), ("Mert yorgun.", false)] {
+        let new = NewNote {
+            share,
+            ..note(text)
+        };
+        it.store.add(&talk, Author::Agent, new).unwrap();
+    }
+    for (listener, notes, is_told) in [
+        (Listener::Person(Some("Ayşe".to_owned())), 1, true),
+        (Listener::Person(None), 1, true),
+        (Listener::Person(Some("Mert".to_owned())), 2, false),
+        (Listener::Owner, 2, false),
+    ] {
+        it.store.set_listener(listener.clone());
+        let found = it.store.search("ciro", Scope::Everything, 5).unwrap();
+        assert_eq!(found[0].elsewhere, is_told, "{listener:?}");
+        let Listener::Person(person) = listener else {
+            continue;
+        };
+        let wake = input(json!({"person": person}));
+        let packet = it.store.moment(Moment::Wake, wake).unwrap().context;
+        assert_eq!(packet.matches("- n-").count(), notes, "{packet}");
+        assert_eq!(packet.contains(ELSEWHERE), is_told, "{packet}");
+    }
 }

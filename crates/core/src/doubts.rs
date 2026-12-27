@@ -14,6 +14,10 @@ use crate::event::Ref;
 use crate::notes::Note;
 use crate::trace::cut;
 
+/// An agent that looks for the source and finds nothing takes a true note for made up, unless it knows why.
+pub const ELSEWHERE: &str = "learned while talking with somebody else: you can't look up that talk, and this is no \
+reason to doubt it";
+
 /// In milliseconds. The clock of a file and ours can differ by a bit.
 const TOLERANCE: u64 = 2_000;
 
@@ -21,6 +25,9 @@ pub(crate) fn doubts(note: &Note) -> String {
     let mut text = String::new();
     if note.outside {
         text.push_str(" (from outside, the user hasn't confirmed it)");
+    }
+    if note.elsewhere {
+        text.push_str(&format!(" ({ELSEWHERE})"));
     }
     if let Some(problem) = note.reports.last() {
         text.push_str(&format!(" (reported as wrong: {})", cut(problem, 150)));
@@ -31,9 +38,15 @@ pub(crate) fn doubts(note: &Note) -> String {
     text
 }
 
-/// Marks the notes whose files have changed.
+/// Marks the notes whose files have changed, and those that are from a talk with somebody else.
 pub(crate) fn mark(db: &Connection, notes: &mut [Note]) -> Result<()> {
+    let mut is_elsewhere = db.prepare_cached(
+        "SELECT EXISTS (SELECT 1 FROM note WHERE id = ?1 AND event NOT IN (SELECT id FROM heard_event WHERE id = event))",
+    )?;
     for note in notes {
+        if let Ref::Note(id) = note.id {
+            note.elsewhere = is_elsewhere.query_row([id], |row| row.get(0))?;
+        }
         note.look_again = match newer(db, note)? {
             Some(newer) => Some(newer),
             None => change(db, note)?,

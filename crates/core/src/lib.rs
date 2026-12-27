@@ -40,6 +40,7 @@ mod write;
 
 pub use agent::{Answer, Input, Moment};
 pub use compile::Hints;
+pub use doubts::ELSEWHERE;
 pub use effect::{Count, Effect, STEPS_AFTER};
 pub use erase::{ErasePlan, EraseRequest};
 pub use error::{Error, Result};
