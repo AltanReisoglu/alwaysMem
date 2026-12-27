@@ -11,6 +11,7 @@ use crate::event::{Body, Envelope, Kind, Ref};
 use crate::ontology::LinkKind;
 use crate::reflex::{self, Act};
 use crate::search::{fold, wanted};
+use crate::speak::PREFERENCES;
 use crate::store::{Store, floor};
 use crate::view::{self, link};
 use crate::{Scope, clock};
@@ -181,6 +182,10 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
         // Whatever the agent saw before may be gone from its context.
         db.prepare_cached("DELETE FROM shown WHERE run = ?1")?
             .execute([&run])?;
+        if body.data[PREFERENCES] == true {
+            db.prepare_cached("INSERT INTO shown VALUES (?1, ?2, ?3)")?
+                .execute(params![run, PREFERENCES, event.id])?;
+        }
     }
     for what in &event.shown {
         db.prepare_cached("INSERT OR REPLACE INTO shown VALUES (?1, ?2, ?3)")?

@@ -734,6 +734,64 @@ fn replays_a_recorded_run() {
     );
 }
 
+#[test]
+fn replays_a_run_with_the_second_agent() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let (data, project) = (data.path(), project.path());
+    watch_with(
+        data,
+        project,
+        r##"text=$(cat); case "$text" in
+        *"What the quick reader thinks"*) echo '{"say": "Testler 5433 portunda.", "topic": "known_error", "about": ["n-1"]}';;
+        *"The latest step of the agent failed"*n-1*) echo '{"thing": "port", "worth": true, "about": ["n-1"]}';;
+        *"New steps"*) echo '{"notes": [{"text": "Testler 5433 portunda.", "kind": "constraint", "sources": ["k-2"]}], "task": {}}';;
+        *) echo '{"thing": "", "worth": false, "about": []}';;
+        esac"##,
+    );
+    let settings = std::fs::read_to_string(data.join("watcher.json")).unwrap();
+    let settings = settings.replace("\"notes\":false", "\"notes\":true");
+    std::fs::write(data.join("watcher.json"), settings).unwrap();
+    let line = |session: &str, at: u64, moment: &str, more: Value| {
+        let mut line = json!({"moment": moment, "session": session, "project": "/p", "at": 1_796_104_800_000 + at});
+        line.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        line.to_string() + "\n"
+    };
+    let step = |number: u64, ok: bool, output: &str| {
+        let run = json!({"tool": "Bash", "input": {"command": format!("make {number}")}, "ok": ok, "output": output});
+        line("b", 1_000 * number, "after", run)
+    };
+    let mut lines = line("a", 0, "wake", json!({}))
+        + &line("a", 1, "message", json!({"text": "Testler 5433 portunda."}))
+        + &line("a", 2, "end", json!({"text": "Tamam."}))
+        + &line("b", 3, "wake", json!({}));
+    for number in 1..12 {
+        lines += &step(number, true, &format!("{number} is up to date"));
+    }
+    lines += &step(12, false, "Error: connection refused by 5432");
+    lines += &step(13, true, "ok");
+    let recorded = project.join("recorded.jsonl");
+    std::fs::write(&recorded, lines).unwrap();
+    let kept = project.join("kept");
+    let (recorded, kept_at) = (recorded.to_str().unwrap(), kept.to_str().unwrap());
+    let arguments = ["replay", recorded, "--watch", "--keep", kept_at];
+    let shown = run(data, project, &arguments).unwrap();
+    assert!(
+        shown.contains("b step 13: watcher (1 times)")
+            && shown.contains("Testler 5433 portunda. [n-1]")
+            && shown.contains("the second agent looked 3 times for $"),
+        "{shown}"
+    );
+    let log = run(&kept, project, &["watch", "log"]).unwrap();
+    assert!(
+        log.contains("worth a closer look: n-1") && log.contains("hunch"),
+        "{log}"
+    );
+    let error = run(data, project, &arguments).unwrap_err();
+    assert!(error.contains("is there already"), "{error}");
+}
+
 /// The agent that people are shown in the README.
 #[test]
 fn the_example_in_python_works() {
@@ -902,7 +960,9 @@ fn reads_along_in_the_background() {
         "UserPromptSubmit",
         json!({"prompt": "Bir soru daha"}),
     );
-    assert!(status().contains("reads along right now"), "{}", status());
+    until("it comes back", || {
+        status().contains("reads along right now")
+    });
     run(data, project, &["watch", "off"]).unwrap();
     until("it stops", || {
         let lock = std::fs::File::open(data.join("watcher.lock")).unwrap();

@@ -16,7 +16,8 @@ use crate::event::{Author, Context, Ref};
 use crate::notes::{self, Note};
 use crate::preferences::hash;
 use crate::redact;
-use crate::reflex::{Hint, Rule};
+use crate::reflex::{Hint, Rule, STEPS_BETWEEN, steps_since};
+use crate::speak::PREFERENCES;
 use crate::store::{Store, Writer};
 use crate::trace::Step;
 
@@ -155,6 +156,25 @@ impl Store {
     }
 }
 
+/// Whether the agent has only just got it, with its memory or with a message. Then there is no need to stop it.
+fn has_just_read(db: &Connection, context: &Context, rule: &Reminder) -> Result<bool> {
+    let what = match rule.note {
+        Some(note) => note.to_string(),
+        None => PREFERENCES.to_owned(),
+    };
+    let event: Option<u64> = db
+        .prepare_cached(
+            "SELECT event.id FROM shown JOIN event ON event.id = shown.event
+             WHERE shown.run = ?1 AND what = ?2 AND kind IN ('wake', 'message')",
+        )?
+        .query_row([context.run(), what], |row| row.get(0))
+        .optional()?;
+    match event {
+        Some(event) => Ok(steps_since(db, context.run_number(), event)? < STEPS_BETWEEN),
+        None => Ok(false),
+    }
+}
+
 impl Writer<'_> {
     /// The rules that go with this step, if the agent has to hear them now.
     pub fn remind(&self, context: &Context, step: &Step) -> Result<Option<Told>> {
@@ -175,6 +195,7 @@ impl Writer<'_> {
         for mut rule in rules {
             rule.key = format!("{}:{}", Rule::Constraint.name(), rule.key);
             if due.len() < MOST_RULES
+                && !has_just_read(self.db(), context, &rule)?
                 && !is_fresh(self.db(), context.run_number(), &rule.key, self.now())?
             {
                 due.push(rule);

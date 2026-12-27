@@ -412,7 +412,7 @@ fn erasing_leaves_no_copy() {
         .id();
     it.store.refresh().unwrap();
     fs::write(it.path("preferences.md"), format!("- {secret}\n")).unwrap();
-    assert!(files_with(it.folder.path(), "0142").len() >= 5);
+    assert!(files_with(it.folder.path(), "555 0142").len() >= 5);
 
     let request = EraseRequest {
         what: vec![id],
@@ -431,7 +431,7 @@ fn erasing_leaves_no_copy() {
     fs::remove_file(it.path("preferences.md")).unwrap();
 
     assert_eq!(
-        files_with(it.folder.path(), "0142"),
+        files_with(it.folder.path(), "555 0142"),
         [] as [std::path::PathBuf; 0]
     );
     assert_eq!(
@@ -482,7 +482,7 @@ fn erases_what_was_forgotten_or_replaced() {
     it.store
         .update(first, Author::User, note("yeni telefon 555 0199"))
         .unwrap();
-    let last = add(&mut it.store, "unutulan bilgi 777");
+    let last = add(&mut it.store, "unutulan bilgi zeytin");
     it.store.forget(last, Author::User).unwrap();
     let before = all(&mut it.store);
     let request = EraseRequest {
@@ -491,8 +491,8 @@ fn erases_what_was_forgotten_or_replaced() {
     };
     let plan = it.store.plan_erase(&request).unwrap();
     it.store.erase(&plan).unwrap();
-    assert!(files_with(it.folder.path(), "0142").is_empty());
-    assert!(files_with(it.folder.path(), "777").is_empty());
+    assert!(files_with(it.folder.path(), "555 0142").is_empty());
+    assert!(files_with(it.folder.path(), "zeytin").is_empty());
     assert_eq!(all(&mut it.store), before);
     assert!(
         it.store.plan_erase(&request).is_err(),

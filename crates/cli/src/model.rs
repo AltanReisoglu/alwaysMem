@@ -147,6 +147,10 @@ fn run(
         .args(arguments)
         .current_dir(folder)
         .env(ASKING, "1")
+        // Claude Code would pay double to keep a question in its cache that nobody asks again.
+        .env("DISABLE_PROMPT_CACHING", "1")
+        // It would also ask a second time, for a title of the session.
+        .env("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1")
         // Together with whatever it starts itself, so that all of it can be stopped.
         .process_group(0)
         .stdin(Stdio::piped())

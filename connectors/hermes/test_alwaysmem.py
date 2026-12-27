@@ -111,6 +111,9 @@ class PluginTest(unittest.TestCase):
         self.alwaysmem("add", "Run the tests first", "--kind", "constraint", "--when", "git push")
         hermes = Hermes()
         hermes.hears("Publish it")
+        # The rule is in the memory that the agent has only just got. It is told again once that is a while ago.
+        for step in range(10):
+            hermes.uses("terminal", {"command": f"cat {step}.txt"}, terminal(f"{step}"))
         push = ("terminal", {"command": "git push"}, terminal("pushed"))
         self.assertIn("Run the tests first", hermes.uses(*push))
         os.environ["ALWAYSMEM_NOW"] = "4000000000000"

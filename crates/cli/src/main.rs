@@ -151,10 +151,7 @@ enum Command {
         command: watch::WatchCommand,
     },
     /// Show where the memory would have spoken up in a recorded run. It changes no memory
-    Replay {
-        /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
-        file: PathBuf,
-    },
+    Replay(replay::Replay),
     /// See how much of recorded runs can still be answered from the notes that a model took. It asks models, and that
     /// costs money
     Exam(exam::Exam),
@@ -228,6 +225,16 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         exam::run(&watch::Settings::read(&directory)?, exam)?;
         return Ok(ExitCode::SUCCESS);
     }
+    if let Command::Replay(asked) = &arguments.command {
+        let settings = match asked.watch {
+            true => Some(watch::Settings::read(
+                &directory.map_or_else(default_directory, Ok)?,
+            )?),
+            false => None,
+        };
+        replay::run(asked, settings.as_ref(), hints()?)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let open = || open(directory);
     // The hooks and `agent` answer even if the memory can't be opened.
     if matches!(arguments.command, Command::Hook) {
@@ -246,10 +253,6 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         Command::Agent { moment } => return agent(open, project, arguments.person, moment),
         Command::Tools => {
             println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
-            return Ok(ExitCode::SUCCESS);
-        }
-        Command::Replay { file } => {
-            replay::run(&file, hints()?)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Ontology => {
@@ -409,7 +412,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         }
         Command::Hook
         | Command::Agent { .. }
-        | Command::Replay { .. }
+        | Command::Replay(_)
         | Command::Exam(_)
         | Command::Tools
         | Command::Ontology => {

@@ -250,6 +250,10 @@ fn it_is_still_there_for_its_person_and_for_the_owner() {
     ] {
         assert!(wake.contains(text), "{text}: {wake}");
     }
+    // He has just read it, so the step isn't stopped before a while has passed.
+    for number in 0..10 {
+        it.step(Some("ali"), &format!("cat {number}.txt"), "", true);
+    }
     let stopped = it.step(Some("ali"), "./al.sh", "", true);
     assert!(stopped.contains("Önce zümrüt fiyatına bak."), "{stopped}");
 

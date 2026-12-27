@@ -28,6 +28,8 @@ pub(crate) struct Packet {
     pub shown: Vec<Ref>,
     pub held: Vec<Ref>,
     pub due: Vec<Due>,
+    /// Whether all of the preferences are in it.
+    pub has_preferences: bool,
 }
 
 struct Line {
@@ -44,10 +46,11 @@ struct Builder {
 }
 
 impl Builder {
-    /// Adds the lines that fit into this share of the room, and says how to get at the others.
-    fn section(&mut self, title: &str, lines: Vec<Line>, percent: usize, rest: &str) {
+    /// Adds the lines that fit into this share of the room, and says how to get at the others. Gives how many there
+    /// are of those.
+    fn section(&mut self, title: &str, lines: Vec<Line>, percent: usize, rest: &str) -> usize {
         if lines.is_empty() {
-            return;
+            return 0;
         }
         let mut most = (self.room * percent / 100).min(self.left);
         let head = format!("\n\n## {title}");
@@ -56,7 +59,7 @@ impl Builder {
         let taken = head.chars().count() + closing;
         if most <= taken {
             self.held.extend(lines.iter().filter_map(|line| line.what));
-            return;
+            return lines.len();
         }
         most -= taken;
         let mut body = String::new();
@@ -79,6 +82,7 @@ impl Builder {
         self.left -= head.chars().count() + body.chars().count();
         self.text.push_str(&head);
         self.text.push_str(&body);
+        left_out
     }
 }
 
@@ -146,7 +150,7 @@ impl Store {
             what: None,
             text: text.to_owned(),
         });
-        builder.section("Preferences of the user", lines.collect(), 40, &rest);
+        let left_out = builder.section("Preferences of the user", lines.collect(), 40, &rest);
 
         let (constraints, others): (Vec<Note>, Vec<Note>) = notes
             .into_iter()
@@ -256,6 +260,7 @@ impl Store {
             shown: builder.shown,
             held: builder.held,
             due,
+            has_preferences: left_out == 0,
         })
     }
 }

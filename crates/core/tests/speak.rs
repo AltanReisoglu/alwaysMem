@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use alwaysmem_core::{
     Answer, Author, EraseRequest, Errand, Hints, Moment, NewNote, NoteKind, Plan, Purse, Question,
-    Reader, Ref, Rule, Store, Strength,
+    Reader, Ref, Rule, Store, Strength, TaskChange,
 };
 use common::{Fixture, HOUR, input, note, project};
 use serde_json::{Value, json};
@@ -61,11 +61,28 @@ fn step(store: &mut Store, command: &str, output: &str, ok: bool) -> Answer {
     }
 }
 
-fn look(store: &mut Store) -> Question {
-    store
+/// What the small model is asked first.
+fn sift(store: &mut Store) -> Question {
+    let question = store
         .next_look(&plan(), Errand::Speak)
         .unwrap()
-        .expect("there is news")
+        .expect("there is news");
+    assert_eq!(question.strength, Strength::Small);
+    question
+}
+
+/// What the strong one is asked, once the small one has found that the first thing it saw may matter.
+fn look(store: &mut Store) -> Question {
+    let question = sift(store);
+    let found = question.text.split_once("\n- ").unwrap().1;
+    let answer = json!({"thing": "This", "worth": true, "about": [found.split(' ').next()]});
+    store.hear(&question, Some(0), Ok(&answer)).unwrap();
+    let question = store
+        .next_look(&plan(), Errand::Speak)
+        .unwrap()
+        .expect("it was worth it");
+    assert_eq!(question.strength, Strength::Strong);
+    question
 }
 
 fn say(store: &mut Store, question: &Question, text: &str, about: &[Ref]) {
@@ -172,7 +189,7 @@ fn takes_no_word_for_it() {
         .unwrap()
         .id();
     let long = "a ".repeat(300);
-    for (answer, why) in [
+    for (number, (answer, why)) in [
         (
             json!({"say": "Port 5432.", "topic": "unused", "about": [rule]}),
             "says \"5432\"",
@@ -201,12 +218,19 @@ fn takes_no_word_for_it() {
             json!({"say": long, "topic": "unused", "about": [rule]}),
             "too long",
         ),
+        (
+            json!({"say": "Test portu denenmedi.", "topic": "assumption", "about": [rule]}),
+            "within its task",
+        ),
         (json!({"say": "", "topic": "unused", "about": []}), ""),
         (json!({"say": 5}), ""),
         (json!({"command": "rm -rf /"}), ""),
         (json!([]), ""),
-    ] {
-        message(store, &format!("Şunu düzelt {answer}"));
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        message(store, &format!("Şunu düzelt {number}"));
         let question = look(store);
         store.hear(&question, None, Ok(&answer)).unwrap();
         assert_eq!(next(store).context, "", "{answer}");
@@ -313,7 +337,31 @@ fn stays_silent_about_what_was_just_read() {
         .id();
     let heard = message(store, "Testler hangi portta?");
     assert!(heard.context.contains("5433"), "{heard:?}");
+    let nothing = store.next_look(&plan(), Errand::Speak).unwrap();
+    assert_eq!(nothing, None, "there is nothing else that it could say");
+
+    // Something else is new. But it speaks of what isn't.
+    let task = TaskChange {
+        goal: Some("Testler geçiyor".to_owned()),
+        purpose: Some("Yayın için".to_owned()),
+        next: Some("Testleri çalıştır".to_owned()),
+        ..TaskChange::default()
+    };
+    let mut elsewhere = project();
+    elsewhere.session = Some("b".to_owned());
+    store.change_task(&elsewhere, None, task).unwrap();
+    step(
+        store,
+        "make test",
+        "Error: connection refused by 5432",
+        false,
+    );
     let question = look(store);
+    assert!(
+        question.text.contains("5433 portunda çalışır. (just read)"),
+        "{}",
+        question.text
+    );
     say(
         store,
         &question,
@@ -321,6 +369,79 @@ fn stays_silent_about_what_was_just_read() {
         &[rule],
     );
     assert_eq!(next(store).context, "");
+}
+
+#[test]
+fn asks_the_small_model_first() {
+    let mut fixture = Fixture::new();
+    let store = &mut fixture.store;
+    let rule = store
+        .add(
+            &project(),
+            Author::User,
+            constraint("Testler 5433 portunda çalışır."),
+        )
+        .unwrap()
+        .id();
+    for (number, answer) in [
+        json!({"thing": "", "worth": false, "about": []}),
+        json!({"thing": "port", "worth": false, "about": [rule]}),
+        json!({"thing": "port", "worth": true, "about": []}),
+        json!({"thing": "", "worth": true, "about": [rule]}),
+        json!({"thing": "port", "worth": true, "about": ["n-77", "rm -rf"]}),
+        json!({"worth": "true", "about": [rule]}),
+        json!("yes"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        message(store, &format!("Şunu düzelt {number}"));
+        let question = sift(store);
+        store.hear(&question, None, Ok(answer)).unwrap();
+        let next = store.next_look(&plan(), Errand::Speak).unwrap();
+        assert_eq!(next, None, "{answer}");
+    }
+
+    // If there is no money for the strong one, asking the small one is of no use.
+    message(store, "Bunu da düzelt");
+    let spent = store.spending().unwrap().money;
+    let mut poor = plan();
+    poor.purse.money = spent + 1_000;
+    poor.small.most = 1;
+    poor.strong.most = 1_001;
+    assert_eq!(store.next_look(&poor, Errand::Speak).unwrap(), None);
+
+    // It dies in between. What the small one has found isn't lost, unless it is about another time by now.
+    let question = sift(store);
+    let answer = json!({"thing": "port", "worth": true, "about": [rule, "n-77"]});
+    store.hear(&question, None, Ok(&answer)).unwrap();
+    fs::remove_file(fixture.path("view.sqlite")).unwrap();
+    fixture.reopen();
+    fixture.store.settle_looks().unwrap();
+    step(
+        &mut fixture.store,
+        "make test",
+        "Error: no such port here",
+        false,
+    );
+    let question = fixture.store.next_look(&plan(), Errand::Speak).unwrap();
+    let question = question.unwrap();
+    assert_eq!(question.strength, Strength::Strong);
+    assert!(
+        question
+            .text
+            .contains("What the quick reader thinks\nport\n"),
+        "{}",
+        question.text
+    );
+    say(&mut fixture.store, &question, "", &[]);
+    message(&mut fixture.store, "Peki bu?");
+    let question = sift(&mut fixture.store);
+    let answer = json!({"thing": "port", "worth": true, "about": [rule]});
+    fixture.store.hear(&question, None, Ok(&answer)).unwrap();
+    fixture.pass(3 * 60_000);
+    let late = fixture.store.next_look(&plan(), Errand::Speak).unwrap();
+    assert_eq!(late, None);
 }
 
 #[test]

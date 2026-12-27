@@ -382,7 +382,7 @@ fn look(store: &mut Store, settings: &Settings, errand: Errand) -> Result<bool> 
     Ok(true)
 }
 
-fn ask(store: &mut Store, settings: &Settings, question: &Question) -> Result<()> {
+pub fn ask(store: &mut Store, settings: &Settings, question: &Question) -> Result<()> {
     let asked = settings.model(question.strength).ask(
         &folder(store.directory())?,
         question.system,

@@ -64,6 +64,13 @@ pub fn look(look: &Looked) -> String {
     } else if !look.is_over {
         text.push_str("\n  isn't over yet");
     }
+    if came["worth"] == true {
+        let about: Vec<String> = list("about")
+            .iter()
+            .filter_map(|what| what.as_str().map(str::to_owned))
+            .collect();
+        text.push_str(&format!("\n  worth a closer look: {}", about.join(", ")));
+    }
     if let Some(said) = came["said"]["text"].as_str() {
         text.push_str(&format!("\n  said: {said}"));
     }

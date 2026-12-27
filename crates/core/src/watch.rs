@@ -42,6 +42,8 @@ pub enum Why {
     Error,
     /// The agent goes round in circles, and was told so.
     Circle,
+    /// The small model has found something that may be worth saying.
+    Hunch,
     /// The agent is about to do something that others will notice.
     Job,
     /// The agent has ended its turn.
@@ -68,6 +70,7 @@ impl Why {
             Why::Message => "message",
             Why::Error => "error",
             Why::Circle => "circle",
+            Why::Hunch => "hunch",
             Why::Job => "job",
             Why::End => "end",
             Why::Cut => "cut",
@@ -80,6 +83,12 @@ impl Why {
             Why::End | Why::Cut | Why::Many => Errand::Write,
             _ => Errand::Speak,
         }
+    }
+
+    /// Whether the small model first decides if there is anything to say, since there mostly isn't. While the agent
+    /// waits there is no time for that.
+    pub fn is_sifted(self) -> bool {
+        matches!(self, Why::Message | Why::Error | Why::Circle)
     }
 }
 
@@ -229,7 +238,7 @@ pub struct Looked {
     /// In millionths of a dollar.
     pub spent: u64,
     pub failed: Option<String>,
-    /// `said` or `wrote`, and `dropped` with the reasons.
+    /// `worth`, `said` or `wrote`, and `dropped` with the reasons.
     pub came: Value,
 }
 
@@ -342,6 +351,7 @@ impl Store {
                     let read = serde_json::from_value::<Vec<Ref>>(asked.data["read"].clone());
                     let (answer, read) = (&answered.data["answer"], read.unwrap_or_default());
                     match why.errand() {
+                        Errand::Speak if why.is_sifted() => speak::sifted(why, answer, &read),
                         Errand::Speak => speak::check(&store.write()?, answer, &read)?,
                         Errand::Write => {
                             let after = asked.data["after"].as_u64().unwrap_or_default();
@@ -508,7 +518,12 @@ pub(crate) fn begin(
 }
 
 /// Why no model may be asked now, if none may.
-fn kept_from(db: &Connection, now: u64, most: u64, purse: &Purse) -> Result<Option<Began>> {
+pub(crate) fn kept_from(
+    db: &Connection,
+    now: u64,
+    most: u64,
+    purse: &Purse,
+) -> Result<Option<Began>> {
     let spending = spending(db, now)?;
     if let Some(until) = spending.resting {
         return Ok(Some(Began::Resting(until)));
@@ -582,7 +597,7 @@ fn known((why, event, context): (String, u64, Context)) -> Option<News> {
 fn to_speak_of(db: &Connection, since: u64, now: u64) -> Result<Vec<News>> {
     let mut statement = db.prepare_cached(&format!(
         "{NEWS} WHERE news.event > ?1 AND news.at >= ?2 AND why NOT IN ('end', 'cut', 'many')
-         ORDER BY why = 'job' DESC, news.event DESC LIMIT ?3"
+         ORDER BY why = 'job' DESC, why = 'hunch' DESC, news.event DESC LIMIT ?3"
     ))?;
     let rows = statement.query_map(
         params![since, now.saturating_sub(STALE), MOST_RUNS],
@@ -645,7 +660,7 @@ impl Writer<'_> {
         {
             return Ok(None); // It is about to do what it was stopped at a moment ago.
         }
-        let most = plan.reader(speak::BEFORE_A_JOB).most;
+        let most = plan.reader(speak::SPEAKER).most;
         if kept_from(self.db(), self.now(), most, &plan.purse)?.is_some()
             || speak::material(self, context, Why::Job, u64::MAX)?.is_none()
         {
@@ -765,8 +780,13 @@ pub(crate) fn notice(db: &Connection, event: &Envelope, body: &Body) -> Result<(
 }
 
 fn tell_news(db: &Connection, run: i64, why: Why, event: &Envelope) -> Result<()> {
+    tell_news_from(db, run, why, event, event.at)
+}
+
+/// `at` is the time of what it is about, since all of it gets too old to be of help.
+fn tell_news_from(db: &Connection, run: i64, why: Why, event: &Envelope, at: u64) -> Result<()> {
     db.prepare_cached("INSERT OR REPLACE INTO news VALUES (?1, ?2, ?3, ?4)")?
-        .execute(params![run, why.name(), event.id, event.at])?;
+        .execute(params![run, why.name(), event.id, at])?;
     Ok(())
 }
 
@@ -865,6 +885,14 @@ pub(crate) fn apply(
         (_, Some(Ref::Event(began))) => {
             db.prepare_cached("UPDATE look SET stage = ?2 WHERE began = ?1")?
                 .execute(params![began, look.stage.name()])?;
+            let is_worth = body.is_some_and(|body| body.data["worth"] == true);
+            if let (true, Some(run)) = (is_worth, run) {
+                let at: Option<u64> = db
+                    .prepare_cached("SELECT at FROM event WHERE id = ?1")?
+                    .query_row([began], |row| row.get(0))
+                    .optional()?;
+                tell_news_from(db, run, Why::Hunch, event, at.unwrap_or(event.at))?;
+            }
             if let Some(said) = body.and_then(|body| body.data.get("said")) {
                 let mut said = said.clone();
                 said["look"] = Ref::Event(began).to_string().into();

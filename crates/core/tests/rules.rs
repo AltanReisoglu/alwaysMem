@@ -78,8 +78,13 @@ fn it_is_told_again_when_it_may_be_lost() {
     it.pass(2_000);
     it.run("a", "git push");
 
+    // It is in the memory that the agent has only just got.
     let wake = json!({"session": "a", "source": "compact"});
     it.store.moment(Moment::Wake, input(wake)).unwrap();
+    it.run("a", "git push");
+    for number in 0..9 {
+        it.run("a", &format!("cat {number}.txt"));
+    }
     assert!(!it.before("a", "git push").allow);
     it.pass(2_000);
 
@@ -124,6 +129,15 @@ fn several_rules_come_together() {
     );
     it.pass(2_000);
     assert!(it.before("a", "git push origin main").allow);
+
+    // An agent that has only just got them isn't stopped.
+    let wake = json!({"session": "c"});
+    it.store.moment(Moment::Wake, input(wake)).unwrap();
+    it.run("c", "git push");
+    for number in 0..9 {
+        it.run("c", &format!("cat {number}.txt"));
+    }
+    assert!(!it.before("c", "git push").allow);
 
     // What is forgotten or changed isn't told as it was.
     it.store.forget(first, Author::User).unwrap();

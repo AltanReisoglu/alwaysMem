@@ -15,7 +15,7 @@ use crate::event::{Author, Context, Draft, Kind, Ref};
 use crate::obligations::{self, Begin};
 use crate::people::{self, Listener};
 use crate::reflex::{self, Act, Finding, Hint, Outcome};
-use crate::speak;
+use crate::speak::{self, PREFERENCES};
 use crate::store::Store;
 use crate::trace::{self, Step};
 use crate::watch;
@@ -139,6 +139,9 @@ impl Store {
                 let mut draft = Draft::new(Kind::Wake, Author::Code).body(&context, &step);
                 draft.shown = packet.shown;
                 draft.held = packet.held;
+                if let (true, Some(body)) = (packet.has_preferences, &mut draft.body) {
+                    body.data[PREFERENCES] = true.into();
+                }
                 if let Some(told) = told {
                     answer.hint = Some(draft.telling(told));
                 }
