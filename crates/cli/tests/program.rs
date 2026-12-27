@@ -12,8 +12,27 @@ fn program(data: &Path, project: &Path) -> Command {
     command
         .env("ALWAYSMEM_DIR", data)
         .env_remove("CLAUDE_PROJECT_DIR")
+        .env_remove("ALWAYSMEM_PROJECT")
+        .env_remove("ALWAYSMEM_NOW")
         .current_dir(project);
     command
+}
+
+/// Runs a command with something on its standard input. Gives its status and its output.
+fn pipe(data: &Path, project: &Path, arguments: &[&str], input: &str) -> (Option<i32>, String) {
+    let mut child = program(data, project)
+        .args(arguments)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    write!(child.stdin.take().unwrap(), "{input}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    (
+        output.status.code(),
+        String::from_utf8(output.stdout).unwrap(),
+    )
 }
 
 /// Runs a command, and returns its output if it succeeds and its error if not.
@@ -115,6 +134,25 @@ impl Client {
     }
 }
 
+const TOOLS: [&str; 16] = [
+    "begin",
+    "change_task",
+    "close",
+    "finish",
+    "forget",
+    "history",
+    "links",
+    "obligations",
+    "owe",
+    "recall",
+    "recent",
+    "remember",
+    "report",
+    "suggest_preference",
+    "tasks",
+    "update",
+];
+
 #[test]
 fn both_kinds_of_clients_can_use_it() {
     for start in [Client::older, Client::newer] {
@@ -133,18 +171,20 @@ fn both_kinds_of_clients_can_use_it() {
             .map(|tool| tool["name"].as_str().unwrap())
             .collect();
         names.sort();
-        assert_eq!(names, ["forget", "recall", "recent", "remember", "update"]);
+        assert_eq!(names, TOOLS);
+        let schema = &tools["tools"][0]["inputSchema"];
+        assert_eq!(schema["type"], "object", "{schema}");
 
         let saved = client.call(
             "remember",
             json!({"text": "Ana dil Rust", "tags": ["language"]}),
         );
-        assert_eq!(saved.as_deref(), Ok("saved as m1"));
+        assert_eq!(saved.as_deref(), Ok("saved as n-1"));
         assert_eq!(
             client
                 .call("remember", json!({"text": "Ana dil Rust"}))
                 .as_deref(),
-            Ok("already saved as m1")
+            Ok("already saved as n-1")
         );
         client
             .call(
@@ -155,7 +195,7 @@ fn both_kinds_of_clients_can_use_it() {
         for query in ["hangi dilde yazıyoruz", "language"] {
             let found = client.call("recall", json!({"query": query})).unwrap();
             assert!(
-                found.starts_with("[m1] ") && found.ends_with("Ana dil Rust"),
+                found.starts_with("[n-1] ") && found.ends_with("Ana dil Rust"),
                 "{found}"
             );
         }
@@ -163,7 +203,7 @@ fn both_kinds_of_clients_can_use_it() {
             client
                 .call("update", json!({"id": "m1", "text": "Ana dil Zig"}))
                 .as_deref(),
-            Ok("updated m1")
+            Ok("n-3 takes the place of n-1")
         );
         assert!(
             client
@@ -172,16 +212,16 @@ fn both_kinds_of_clients_can_use_it() {
                 .contains("Ana dil Zig")
         );
         assert_eq!(
-            client.call("forget", json!({"id": "m1"})).as_deref(),
-            Ok("forgot m1")
+            client.call("forget", json!({"id": "n-3"})).as_deref(),
+            Ok("forgot n-3")
         );
         assert_eq!(
             client.call("recall", json!({"query": "Zig"})).as_deref(),
-            Ok("no memories found")
+            Ok("no notes found")
         );
         assert_eq!(
             client.call("forget", json!({"id": "m1"})).unwrap_err(),
-            "there is no memory m1"
+            "there is no n-1"
         );
         assert!(client.call("forget", json!({"id": "bir"})).is_err());
         assert!(client.call("remember", json!({"text": " "})).is_err());
@@ -258,7 +298,7 @@ fn works_from_a_terminal() {
 
     assert_eq!(
         run(&["add", "Cuma dağıtım yok", "-t", "deploy"]).unwrap(),
-        "saved as m1\n"
+        "saved as n-1\n"
     );
     let found = run(&["search", "deploy"]).unwrap();
     let root = project.path().canonicalize().unwrap();
@@ -267,71 +307,276 @@ fn works_from_a_terminal() {
         "{found}"
     );
     run(&["update", "m1", "Pazartesi dağıtım var"]).unwrap();
-    run(&["forget", "1"]).unwrap();
-    assert_eq!(run(&["list", "--all"]).unwrap(), "no memories found\n");
-    run(&["compact"]).unwrap();
-    assert_eq!(
-        std::fs::read_to_string(data.path().join("memories.jsonl"))
+    assert!(run(&["forget", "n-1"]).unwrap_err().contains("use n-2"));
+    run(&["forget", "n-2"]).unwrap();
+    assert_eq!(run(&["list", "--all"]).unwrap(), "no notes found\n");
+    assert!(
+        run(&["erase", "--forgotten", "--yes"])
             .unwrap()
-            .lines()
-            .count(),
-        1
+            .ends_with("erased 3 texts\n")
     );
     assert_eq!(
         run(&["forget", "m1"]).unwrap_err(),
-        "alwaysmem: there is no memory m1\n"
+        "alwaysmem: there is no n-1\n"
+    );
+    assert!(run(&["status"]).unwrap().contains("notes: 0"));
+    assert!(run(&["ontology"]).unwrap().contains("| supersedes |"));
+
+    // Without an answer nothing is erased.
+    run(&["add", "kalsın"]).unwrap();
+    let (status, text) = pipe(data.path(), &inside, &["erase", "n-3"], "\n");
+    assert_eq!(status, Some(1));
+    assert!(text.contains("kalsın") && text.contains("nothing was erased"));
+    assert!(run(&["list"]).unwrap().contains("kalsın"));
+}
+
+#[test]
+fn runs_a_command_once() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let once = |key: &str, more: &[&str], script: &str| {
+        let mut arguments = vec!["once", key];
+        arguments.extend(more);
+        arguments.extend(["--", "sh", "-c", script]);
+        pipe(data.path(), project.path(), &arguments, "")
+    };
+    let write = "echo x >> count";
+    let count = || {
+        std::fs::read_to_string(project.path().join("count"))
+            .unwrap()
+            .lines()
+            .count()
+    };
+    assert_eq!(once("a", &[], write).0, Some(0));
+    assert_eq!(once("a", &[], write).0, Some(0));
+    assert_eq!(count(), 1);
+    assert_eq!(once("a", &["--again"], write).0, Some(0));
+    assert_eq!(count(), 2);
+
+    assert_eq!(once("b", &[], "echo x >> count; exit 7").0, Some(7));
+    assert_eq!(
+        once("b", &[], write).0,
+        Some(3),
+        "nobody knows whether it happened"
+    );
+    assert_eq!(count(), 3);
+    let run = |arguments: &[&str]| run(data.path(), project.path(), arguments);
+    run(&["job", "b", "not-done"]).unwrap();
+    assert_eq!(once("b", &[], write).0, Some(0));
+    assert!(run(&["once", "c", "--", "/no/such/program"]).is_err());
+    assert_eq!(once("c", &[], write).0, Some(0), "what never ran can run");
+}
+
+#[test]
+fn tells_what_is_due() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let due = || pipe(data.path(), project.path(), &["due", "--json"], "");
+    let (status, text) = due();
+    assert_eq!(status, Some(1));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["due"],
+        json!([])
+    );
+    let promise = json!({"kind": "promise", "what": "Ara", "due": "2020-01-01T00:00:00Z"});
+    let (status, answer) = pipe(
+        data.path(),
+        project.path(),
+        &["tool", "owe"],
+        &promise.to_string(),
+    );
+    assert_eq!((status, answer.as_str()), (Some(0), "{\"id\":\"y-1\"}\n"));
+    let (status, text) = due();
+    assert_eq!(status, Some(0));
+    assert_eq!(
+        serde_json::from_str::<Value>(&text).unwrap()["due"][0]["id"],
+        "y-1"
+    );
+}
+
+/// What an agent does that knows neither MCP nor Claude Code.
+#[test]
+fn any_agent_can_use_it() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let agent = |moment: &str, input: &str| {
+        let (status, text) = pipe(data.path(), project.path(), &["agent", moment], input);
+        (status, serde_json::from_str::<Value>(&text).unwrap())
+    };
+    let (status, answer) = agent("wake", "");
+    assert_eq!(status, Some(0));
+    assert_eq!(
+        answer,
+        json!({"context": "", "allow": true, "event": "k-1"})
+    );
+    let tools: Value =
+        serde_json::from_str(&run(data.path(), project.path(), &["tools"]).unwrap()).unwrap();
+    let names: Vec<&str> = tools
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|tool| tool["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, TOOLS);
+
+    let note = r#"{"text": "Test veritabanı 5433 portunda"}"#;
+    let saved = run(data.path(), project.path(), &["tool", "remember", note]).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&saved).unwrap(),
+        json!({"id": "n-1", "new": true})
+    );
+    let answer = agent("message", r#"{"text": "veritabanının portu ne?"}"#).1;
+    assert!(
+        answer["context"].as_str().unwrap().contains("5433"),
+        "{answer}"
+    );
+    assert_eq!(
+        agent("before", r#"{"tool": "mail", "key": "a"}"#).1["allow"],
+        true
+    );
+    assert_eq!(
+        agent("before", r#"{"tool": "mail", "key": "a"}"#).1["allow"],
+        false
+    );
+
+    for (input, hint) in [
+        ("{bozuk", "no JSON"),
+        (r#"{"tol": "x"}"#, "unknown field `tol`"),
+        ("{}", "needs `tool`"),
+        (r#"{"tool": 5}"#, "expected a string"),
+    ] {
+        let (status, answer) = agent("before", input);
+        assert_eq!((status, &answer["allow"]), (Some(1), &json!(true)));
+        assert!(answer["error"].as_str().unwrap().contains(hint), "{answer}");
+    }
+
+    // Without a memory an agent goes on, but not with a job that may have been done before.
+    std::fs::write(
+        data.path().join("events/000001.jsonl"),
+        "{\"format\":9,\"log\":\"x\"}\n",
+    )
+    .unwrap();
+    assert_eq!(agent("before", r#"{"tool": "ls"}"#).1["allow"], true);
+    assert_eq!(
+        agent("before", r#"{"tool": "mail", "key": "b"}"#).1["allow"],
+        false
     );
 }
 
 #[test]
-fn hooks_hand_over_memories() {
+fn answers_the_hooks_of_claude_code() {
     let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
     let hook = |event: Value| {
-        let mut child = program(data.path(), project.path())
-            .arg("hook")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
-        write!(child.stdin.take().unwrap(), "{event}").unwrap();
-        let output = child.wait_with_output().unwrap();
-        // Status 2 would block the user's message.
-        assert_ne!(output.status.code(), Some(2));
-        String::from_utf8(output.stdout).unwrap()
+        let (status, text) = pipe(data.path(), project.path(), &["hook"], &event.to_string());
+        // Any other status would show an error, and 2 would block the agent.
+        assert_eq!(status, Some(0));
+        serde_json::from_str::<Value>(&text).unwrap_or_default()
     };
-    let context = |event: Value| {
-        let answer: Value = serde_json::from_str(&hook(event.clone())).unwrap();
-        assert_eq!(
-            answer["hookSpecificOutput"]["hookEventName"],
-            event["hook_event_name"]
-        );
+    let event = |name: &str, session: &str, more: Value| {
+        let mut event = json!({"hook_event_name": name, "session_id": session,
+            "cwd": project.path(), "transcript_path": "/x", "permission_mode": "default"});
+        event
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        event
+    };
+    let context = |answer: &Value| {
         answer["hookSpecificOutput"]["additionalContext"]
             .as_str()
-            .unwrap()
+            .unwrap_or_default()
             .to_owned()
     };
-    let prompt =
-        |text: &str| json!({"hook_event_name": "UserPromptSubmit", "prompt": text, "cwd": "/"});
-    let start = json!({"hook_event_name": "SessionStart", "source": "startup"});
+    let run = |arguments: &[&str]| run(data.path(), project.path(), arguments).unwrap();
 
-    assert_eq!(hook(start.clone()), "");
-    run(
-        data.path(),
-        project.path(),
-        &["add", "Test veritabanı 5433 portunda"],
+    let start = |session: &str| event("SessionStart", session, json!({"source": "startup"}));
+    assert_eq!(hook(start("a")), Value::Null);
+    run(&["add", "Test veritabanı 5433 portunda"]);
+    run(&["add", &format!("Uzun {}", "ş".repeat(5000))]);
+    let answer = hook(start("a"));
+    assert_eq!(
+        answer["hookSpecificOutput"]["hookEventName"],
+        "SessionStart"
+    );
+    assert!(context(&answer).contains("5433") && context(&answer).chars().count() < 1200);
+    let ask = |session: &str| {
+        event(
+            "UserPromptSubmit",
+            session,
+            json!({"prompt": "veritabanının portu neydi?"}),
+        )
+    };
+    assert_eq!(hook(ask("a")), Value::Null, "it has that already");
+    let found = context(&hook(ask("b")));
+    assert!(
+        found.contains("[n-1]") && !found.contains("[n-2]"),
+        "{found}"
+    );
+
+    let owe = json!({"kind": "job", "what": "PR aç", "key": "pr-1", "matches": "gh pr create"});
+    run(&["tool", "owe", &owe.to_string()]);
+    let call = |name: &str, more: Value| {
+        let mut call = event(
+            name,
+            "a",
+            json!({"tool_name": "Bash", "tool_use_id": "t1",
+            "tool_input": {"command": "gh pr create -t x"}}),
+        );
+        call.as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        call
+    };
+    assert_eq!(hook(call("PreToolUse", json!({}))), Value::Null);
+    assert_eq!(
+        hook(call(
+            "PostToolUse",
+            json!({"tool_response": {"stdout": "ok"}})
+        )),
+        Value::Null
+    );
+    let answer = hook(call("PreToolUse", json!({"tool_use_id": "t2"})));
+    assert_eq!(
+        answer["hookSpecificOutput"]["permissionDecision"], "deny",
+        "{answer}"
+    );
+
+    hook(event(
+        "PreToolUse",
+        "a",
+        json!({"tool_name": "Edit", "tool_use_id": "t3",
+        "tool_input": {"file_path": "/x/a.rs"}}),
+    ));
+    hook(event(
+        "PostToolUse",
+        "a",
+        json!({"tool_name": "Edit", "tool_use_id": "t3",
+        "tool_input": {"file_path": "/x/a.rs"}, "tool_response": {}}),
+    ));
+    assert!(run(&["links", "file:/x/a.rs"]).contains(" wrote "));
+    let failure = json!({"error": "Exit code 1\nport dolu", "is_interrupt": false});
+    hook(call("PostToolUseFailure", failure));
+    assert!(run(&["history", "dolu"]).contains("failed"));
+    hook(event(
+        "Stop",
+        "a",
+        json!({"last_assistant_message": "Bitti, özeti yazdım", "stop_hook_active": false}),
+    ));
+    assert!(run(&["history", "özeti"]).contains("answer"));
+    for name in ["PreCompact", "Notification", "SomethingNew"] {
+        assert_eq!(hook(event(name, "a", json!({}))), Value::Null);
+    }
+
+    // If the memory is broken, the user hears of it and the agent goes on.
+    std::fs::write(
+        data.path().join("events/000001.jsonl"),
+        "{\"format\":9,\"log\":\"x\"}\n",
     )
     .unwrap();
-    run(
-        data.path(),
-        project.path(),
-        &["add", &format!("Uzun {}", "ş".repeat(2000))],
-    )
-    .unwrap();
-
-    assert!(context(start.clone()).contains("5433"));
-    assert!(context(start).chars().count() < 1200);
-    let found = context(prompt("veritabanının portu neydi?"));
-    assert!(found.contains("[m1]") && !found.contains("[m2]"), "{found}");
-    assert_eq!(hook(prompt("merhaba")), "");
-    assert_eq!(hook(json!({"hook_event_name": "Stop"})), "");
+    let answer = hook(start("c"));
+    assert!(
+        answer["systemMessage"]
+            .as_str()
+            .unwrap()
+            .contains("isn't working"),
+        "{answer}"
+    );
+    assert!(answer.get("hookSpecificOutput").is_none());
 }

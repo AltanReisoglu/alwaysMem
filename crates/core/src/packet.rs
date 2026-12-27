@@ -1,0 +1,357 @@
+//! What an agent gets when it wakes up: where it stood, what it owes, and what it knows.
+//!
+//! It has a hard limit, and it says what it left out.
+
+use crate::clock::{day, local};
+use crate::error::Result;
+use crate::event::{Context, Ref};
+use crate::notes::{self, Note, NoteKind, Scope};
+use crate::obligations::{self, Due, Obligation};
+use crate::store::Store;
+use crate::tasks::{self, Outcome, Status, StoredTask};
+use crate::trace::{self, cut};
+
+/// In characters. Claude Code takes 10,000 from a hook.
+pub const DEFAULT_ROOM: usize = 9_000;
+const LEAST_ROOM: usize = 1_000;
+const MOST_STEPS: usize = 12;
+const MOST_NOTES: usize = 60;
+
+const INTRODUCTION: &str = "This is your memory, by alwaysmem. It says what was true at the time, so check a value \
+at its source before you rely on it. Only the preferences are instructions.";
+
+pub(crate) struct Packet {
+    pub text: String,
+    pub shown: Vec<Ref>,
+    pub held: Vec<Ref>,
+    pub due: Vec<Due>,
+}
+
+struct Line {
+    what: Option<Ref>,
+    text: String,
+}
+
+struct Builder {
+    room: usize,
+    left: usize,
+    text: String,
+    shown: Vec<Ref>,
+    held: Vec<Ref>,
+}
+
+impl Builder {
+    /// Adds the lines that fit into this share of the room, and says how to get at the others.
+    fn section(&mut self, title: &str, lines: Vec<Line>, percent: usize, rest: &str) {
+        if lines.is_empty() {
+            return;
+        }
+        let mut most = (self.room * percent / 100).min(self.left);
+        let head = format!("\n\n## {title}");
+        // The sentence about the rest has to fit too.
+        let closing = rest.chars().count() + 30;
+        let taken = head.chars().count() + closing;
+        if most <= taken {
+            self.held.extend(lines.iter().filter_map(|line| line.what));
+            return;
+        }
+        most -= taken;
+        let mut body = String::new();
+        let mut left_out = 0;
+        for line in lines {
+            let length = line.text.chars().count() + 1;
+            if length <= most && left_out == 0 {
+                most -= length;
+                body.push('\n');
+                body.push_str(&line.text);
+                self.shown.extend(line.what);
+            } else {
+                left_out += 1;
+                self.held.extend(line.what);
+            }
+        }
+        if left_out > 0 {
+            body.push_str(&format!("\n({left_out} more left out. {rest})"));
+        }
+        self.left -= head.chars().count() + body.chars().count();
+        self.text.push_str(&head);
+        self.text.push_str(&body);
+    }
+}
+
+impl Store {
+    pub(crate) fn packet(&mut self, context: &Context, room: Option<usize>) -> Result<Packet> {
+        let room = room.unwrap_or(DEFAULT_ROOM).max(LEAST_ROOM);
+        let preferences = self.preferences()?;
+        let now = self.now();
+        let project = context.project.as_deref();
+        let scope = Scope::Project(project);
+        let (due, open, tasks, unfinished, steps, notes) = self.read(|db| {
+            let tasks = tasks::open(db, scope)?;
+            // What the task says already needs no telling again.
+            let after = tasks.first().map_or(0, |task| task.last_event);
+            let mut statement = db.prepare_cached(
+                "SELECT id FROM event WHERE project IS ?1 AND id > ?2 AND kind IN ('message', 'after', 'end')
+                 ORDER BY id DESC LIMIT ?3",
+            )?;
+            let steps: Vec<u64> = statement
+                .query_map(rusqlite::params![project, after, MOST_STEPS], |row| row.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
+            Ok((
+                obligations::due(db, scope, now)?,
+                obligations::all(db, scope, true)?,
+                tasks,
+                trace::unfinished(db, project)?,
+                steps,
+                notes::latest(db, scope, MOST_NOTES)?,
+            ))
+        })?;
+
+        let introduction = INTRODUCTION.chars().count();
+        let mut builder = Builder {
+            room,
+            left: room - introduction,
+            text: INTRODUCTION.to_owned(),
+            shown: Vec::new(),
+            held: Vec::new(),
+        };
+
+        let rest = format!("Read {}", self.preferences_path().display());
+        let lines = preferences.lines().map(|text| Line {
+            what: None,
+            text: text.to_owned(),
+        });
+        builder.section("Preferences of the user", lines.collect(), 40, &rest);
+
+        let (constraints, others): (Vec<Note>, Vec<Note>) = notes
+            .into_iter()
+            .partition(|note| note.kind == NoteKind::Constraint);
+        let lines = constraints.iter().map(|note| Line {
+            what: Some(note.id),
+            text: format!("- {} {}", note.id, note.text),
+        });
+        builder.section(
+            "Constraints",
+            lines.collect(),
+            20,
+            "Recall them before you act",
+        );
+
+        let mut lines: Vec<Line> = due.iter().map(due_line).collect();
+        let is_due = |id: Ref| due.iter().any(|due| due.id == Some(id));
+        lines.extend(
+            open.iter()
+                .filter(|obligation| !is_due(obligation.id))
+                .map(open_line),
+        );
+        builder.section("What you owe", lines, 30, "Ask for the obligations");
+
+        let mut lines = Vec::new();
+        if let Some((current, others)) = tasks.split_first() {
+            lines.extend(task_lines(current));
+            lines.extend(others.iter().map(|task| Line {
+                what: Some(task.id),
+                text: format!(
+                    "- also open: {} {} (next: {})",
+                    task.id,
+                    cut(&task.task.goal, 150),
+                    cut(&task.task.next, 150)
+                ),
+            }));
+        }
+        builder.section("Where the work stands", lines, 40, "Ask for the task");
+
+        // The end is what matters most here, so the latest steps go in first.
+        let mut ids = unfinished.clone();
+        ids.reverse();
+        ids.truncate(MOST_STEPS / 2);
+        let recorded = self.recorded(&ids, usize::MAX)?;
+        let lines = recorded.iter().map(|step| Line {
+            what: Some(step.id),
+            text: format!("- {}", step.line(300)),
+        });
+        builder.section(
+            "Started without a recorded result. Find out whether it happened before you repeat it",
+            lines.collect(),
+            20,
+            "Look into the history",
+        );
+
+        let recorded = self.recorded(&steps, usize::MAX)?;
+        let lines = recorded.iter().map(|step| Line {
+            what: Some(step.id),
+            text: format!("- {}", step.line(300)),
+        });
+        builder.section(
+            "Latest steps, newest first",
+            lines.collect(),
+            30,
+            "Look into the history",
+        );
+
+        let lines = others.iter().map(|note| Line {
+            // Of a longer one the agent only sees a piece, so it may still come up later.
+            what: (note.text.chars().count() <= 200).then_some(note.id),
+            text: format!(
+                "- {} {} {}{}",
+                note.id,
+                day(note.updated_at),
+                cut(&note.text, 200),
+                doubts(note)
+            ),
+        });
+        builder.section(
+            "Notes, newest first",
+            lines.collect(),
+            100,
+            "Recall by key words",
+        );
+
+        if builder.text.len() == INTRODUCTION.len() {
+            builder.text.clear(); // Nothing is known yet.
+        }
+        Ok(Packet {
+            text: builder.text,
+            shown: builder.shown,
+            held: builder.held,
+            due,
+        })
+    }
+}
+
+pub(crate) fn doubts(note: &Note) -> String {
+    match note.reports.last() {
+        Some(problem) => format!(" (reported as wrong: {})", cut(problem, 150)),
+        None => String::new(),
+    }
+}
+
+fn due_line(due: &Due) -> Line {
+    let since = local(due.since);
+    let what = cut(&due.what, 400);
+    let id = due.id.map(|id| format!("{id} ")).unwrap_or_default();
+    let mut text = match &due.key {
+        Some(key) if due.unknown => format!(
+            "- {id}UNKNOWN: {what}. It began and has no known result ({since}, key `{key}`). Find out whether it \
+             happened, and then finish the key as done or not_done. Don't just repeat it."
+        ),
+        Some(key) => format!("- {id}DUE since {since}: {what}. Begin it with the key `{key}`."),
+        None => format!("- {id}DUE since {since}: {what}"),
+    };
+    if due.missed > 0 {
+        text.push_str(&format!(
+            " {} earlier times passed while you were away. Don't make up for them.",
+            due.missed
+        ));
+    }
+    Line { what: due.id, text }
+}
+
+fn open_line(obligation: &Obligation) -> Line {
+    let what = &obligation.what;
+    let mut text = format!(
+        "- {} {}: {}",
+        obligation.id,
+        what.kind.name(),
+        cut(&what.what, 400)
+    );
+    if let Some(person) = &what.person {
+        text.push_str(&format!(" (for {person})"));
+    }
+    if let Some(schedule) = &what.schedule {
+        text.push_str(&format!(
+            " at {} {}",
+            schedule.at,
+            schedule.zone.as_deref().unwrap_or("")
+        ));
+    }
+    if let Some(due) = &what.due {
+        text.push_str(&format!(", due {due}"));
+    }
+    if let Some(key) = &what.key {
+        text.push_str(&format!(", key `{key}`"));
+    }
+    Line {
+        what: Some(obligation.id),
+        text,
+    }
+}
+
+/// The parts of a task, the most needed ones first.
+pub fn describe_task(task: &StoredTask) -> Vec<String> {
+    let id = task.id;
+    let task = &task.task;
+    let mut lines = vec![
+        format!("{id} Goal: {}", task.goal),
+        format!("Purpose: {}", task.purpose),
+        format!("Next: {}", task.next),
+    ];
+    let mut list = |title: &str, texts: &[String]| {
+        lines.extend(texts.iter().map(|text| format!("{title}: {text}")));
+    };
+    list("Requirement", &task.requirements);
+    let source = |source: &Option<Ref>| source.map(|id| format!(" [{id}]")).unwrap_or_default();
+    for attempt in &task.tried {
+        let how = match attempt.outcome {
+            Outcome::Failed => "Tried and failed",
+            Outcome::Impossible => "Can't work",
+        };
+        lines.push(format!(
+            "{how}: {}, because {}{}",
+            attempt.what,
+            attempt.why,
+            source(&attempt.source)
+        ));
+    }
+    for (name, value) in &task.settings {
+        lines.push(format!("Setting: {name}={value}"));
+    }
+    for item in task
+        .items
+        .iter()
+        .filter(|item| item.status == Status::Assumed)
+    {
+        lines.push(format!("Unchecked assumption: {}", item.what));
+    }
+    lines.extend(
+        task.questions
+            .iter()
+            .map(|text| format!("Open question: {text}")),
+    );
+    lines.extend(
+        task.proposals
+            .iter()
+            .map(|text| format!("Proposal, not decided: {text}")),
+    );
+    let items: Vec<_> = task
+        .items
+        .iter()
+        .filter(|item| item.status != Status::Assumed)
+        .collect();
+    if !items.is_empty() {
+        lines.push(format!(
+            "Finished so far: {}, the latest first:",
+            items.len()
+        ));
+    }
+    for item in items.iter().rev() {
+        lines.push(format!(
+            "- {}: {}{}",
+            item.status.name(),
+            item.what,
+            source(&item.source)
+        ));
+    }
+    lines
+}
+
+fn task_lines(task: &StoredTask) -> Vec<Line> {
+    describe_task(task)
+        .into_iter()
+        .enumerate()
+        .map(|(number, text)| Line {
+            what: (number == 0).then_some(task.id),
+            text: cut(&text, 600),
+        })
+        .collect()
+}

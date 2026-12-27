@@ -1,15 +1,22 @@
-//! `alwaysmem`: memory that outlives a session, for people at a terminal and for agents over MCP.
+//! `alwaysmem`: memory that outlives a session, for people at a terminal and for any agent.
 
 mod hook;
 mod mcp;
+mod once;
+mod show;
+mod tools;
 
 use std::env;
-use std::io;
+use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use alwaysmem_core::{Added, Memory, Scope, Store};
-use clap::{Parser, Subcommand};
+use alwaysmem_core::{
+    Author, Context, EraseRequest, Input, JobState, Moment, NewNote, NoteKind, Ref, Scope, Store,
+    clock, ontology,
+};
+use clap::{Parser, Subcommand, ValueEnum};
+use serde_json::{Value, json};
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -19,26 +26,37 @@ type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
     about = "Memory that outlives a session, for you and for your agents"
 )]
 struct Arguments {
-    /// The folder that holds the memories [default: $XDG_DATA_HOME/alwaysmem or ~/.local/share/alwaysmem]
+    /// The folder that holds the memory [default: $XDG_DATA_HOME/alwaysmem or ~/.local/share/alwaysmem]
     #[arg(long, env = "ALWAYSMEM_DIR", global = true)]
     dir: Option<PathBuf>,
+    /// The project [default: the Git repository or folder that we are in]
+    #[arg(long, env = "ALWAYSMEM_PROJECT", global = true)]
+    project: Option<String>,
     #[command(subcommand)]
     command: Command,
 }
 
 #[derive(Subcommand)]
 enum Command {
-    /// Save a memory for this project
+    /// Save a note for this project
     Add {
         text: String,
+        #[arg(short, long, value_enum, default_value_t = KindArgument::Fact)]
+        kind: KindArgument,
+        /// Why it was decided
+        #[arg(short, long)]
+        reason: Option<String>,
         /// A word to find it by. Repeat it for more
         #[arg(short, long = "tag")]
         tags: Vec<String>,
         /// Save it for every project
         #[arg(short, long)]
         global: bool,
+        /// Keep it out of the files that are made for reading
+        #[arg(long)]
+        private: bool,
     },
-    /// Find memories of this project and global ones
+    /// Find notes of this project and global ones
     Search {
         query: String,
         #[arg(short, long, default_value_t = 8)]
@@ -47,7 +65,7 @@ enum Command {
         #[arg(short, long)]
         all: bool,
     },
-    /// Show the latest memories
+    /// Show the latest notes
     List {
         #[arg(short, long, default_value_t = 20)]
         limit: usize,
@@ -55,85 +73,428 @@ enum Command {
         #[arg(short, long)]
         all: bool,
     },
-    /// Replace a memory's text
-    Update {
-        #[arg(value_parser = parse_id)]
-        id: u64,
-        text: String,
+    /// Correct a note. The old text stays behind the new one
+    Update { id: Ref, text: String },
+    /// Hide a note. Its text stays on disk until `erase`
+    Forget { id: Ref },
+    /// Search the raw record of what agents did
+    History {
+        #[arg(default_value = "")]
+        query: String,
+        #[arg(short, long, default_value_t = 20)]
+        limit: usize,
+        /// Look in every project
+        #[arg(short, long)]
+        all: bool,
     },
-    /// Hide a memory. Its text stays on disk until `compact`
-    Forget {
-        #[arg(value_parser = parse_id)]
-        id: u64,
+    /// Show where the open tasks stand
+    Tasks,
+    /// Show what is due, and end with status 0 if something is, or 1 if nothing is
+    Due {
+        /// Also show what isn't due yet
+        #[arg(short, long)]
+        all: bool,
+        /// Print JSON, with the time to look again in `next`
+        #[arg(long)]
+        json: bool,
     },
-    /// Erase forgotten and replaced text from the file
-    Compact,
-    /// Serve the memories to an agent over MCP, on standard input and output
+    /// Run a command that must not run twice, such as `alwaysmem once report/2026-12 -- ./send.sh`
+    Once {
+        key: String,
+        /// Run it even if it was done before
+        #[arg(long)]
+        again: bool,
+        #[arg(last = true, required = true)]
+        command: Vec<String>,
+    },
+    /// Say what came of a job with a key
+    Job { key: String, state: StateArgument },
+    /// Show what something is linked to, such as n-12 or file:/full/path
+    Links { what: String },
+    /// Destroy texts for good, after showing what will be gone
+    Erase {
+        /// Such as n-12, k-12, g-12 or y-12
+        what: Vec<Ref>,
+        /// Everything that has this text in it
+        #[arg(short, long)]
+        matching: Option<String>,
+        /// All notes that were forgotten or replaced
+        #[arg(short, long)]
+        forgotten: bool,
+        /// Don't ask
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Show where the memory is, what it couldn't read, and what waits for you
+    Status,
+    /// Show the kinds of things and links that the memory knows
+    Ontology,
+    /// Tell the memory about a moment in an agent's life. Takes JSON on standard input, and answers with JSON
+    Agent { moment: MomentArgument },
+    /// Run one of the tools for agents. Takes its input as JSON, here or on standard input, and answers with JSON
+    Tool { name: String, input: Option<String> },
+    /// List the tools for agents as JSON, in the form that model APIs take
+    Tools,
+    /// Serve the tools over MCP, on standard input and output
     Serve,
-    /// Answer a SessionStart or UserPromptSubmit hook of Claude Code with memories
+    /// Answer a hook of Claude Code
     Hook,
 }
 
+#[derive(Clone, Copy, ValueEnum)]
+enum KindArgument {
+    Fact,
+    Decision,
+    Constraint,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum StateArgument {
+    Done,
+    NotDone,
+    Unknown,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+enum MomentArgument {
+    /// The agent starts, or its context was cut
+    Wake,
+    /// Somebody wrote to the agent
+    Message,
+    /// The agent is about to use a tool
+    Before,
+    /// The tool has ended
+    After,
+    /// The agent has answered
+    End,
+}
+
 fn main() -> ExitCode {
-    match run(Arguments::parse()) {
-        Ok(()) => ExitCode::SUCCESS,
+    let arguments = Arguments::parse();
+    let is_due = matches!(arguments.command, Command::Due { .. });
+    match run(arguments) {
+        Ok(status) => status,
         Err(error) => {
             eprintln!("alwaysmem: {error}");
-            ExitCode::FAILURE
+            ExitCode::from(if is_due { 2 } else { 1 })
         }
     }
 }
 
-fn run(arguments: Arguments) -> Result<()> {
-    let directory = match arguments.dir {
-        Some(directory) => directory,
-        None => default_directory()?,
-    };
-    let mut store = Store::open(directory)?;
-    if !store.damaged().is_empty() {
-        eprintln!(
-            "alwaysmem: skipping lines of {} that can't be read: {:?}",
-            store.path().display(),
-            store.damaged()
-        );
+fn run(arguments: Arguments) -> Result<ExitCode> {
+    let directory = arguments.dir;
+    let open = || open(directory);
+    // The hooks and `agent` answer even if the memory can't be opened.
+    if matches!(arguments.command, Command::Hook) {
+        if let Some(answer) = hook::answer(open, arguments.project, &standard_input()?) {
+            println!("{answer}");
+        }
+        return Ok(ExitCode::SUCCESS);
     }
-    let project = project();
+    let project = arguments.project.or_else(|| project_at(None));
+    match arguments.command {
+        Command::Agent { moment } => return agent(open, project, moment),
+        Command::Tools => {
+            println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Ontology => {
+            print!("{}", ontology::markdown());
+            return Ok(ExitCode::SUCCESS);
+        }
+        _ => {}
+    }
+
+    let mut store = open()?;
+    for place in store.damaged()? {
+        eprintln!("alwaysmem: skipping what can't be read: {place}");
+    }
+    let context = Context {
+        project,
+        ..Context::default()
+    };
     let scope = |all| {
         if all {
             Scope::Everything
         } else {
-            Scope::Project(project.as_deref())
+            Scope::Project(context.project.as_deref())
         }
     };
+    let mut status = ExitCode::SUCCESS;
     match arguments.command {
-        Command::Add { text, tags, global } => {
-            let project = if global { None } else { project.as_deref() };
-            println!("{}", describe_added(store.add(&text, &tags, project)?));
+        Command::Add {
+            text,
+            kind,
+            reason,
+            tags,
+            global,
+            private,
+        } => {
+            let note = NewNote {
+                text,
+                kind: match kind {
+                    KindArgument::Fact => NoteKind::Fact,
+                    KindArgument::Decision => NoteKind::Decision,
+                    KindArgument::Constraint => NoteKind::Constraint,
+                },
+                reason,
+                tags,
+                private,
+                ..NewNote::default()
+            };
+            let everywhere = Context::default();
+            let context = if global { &everywhere } else { &context };
+            let added = store.add(context, Author::User, note)?;
+            println!("{}", tools::added(added)?.text);
         }
         Command::Search { query, limit, all } => {
-            println!("{}", show(&store.search(&query, scope(all), limit)?))
+            println!("{}", show::notes(&store.search(&query, scope(all), limit)?));
         }
-        Command::List { limit, all } => println!("{}", show(&store.recent(scope(all), limit)?)),
+        Command::List { limit, all } => {
+            println!("{}", show::notes(&store.recent(scope(all), limit)?));
+        }
         Command::Update { id, text } => {
-            store.update(id, &text)?;
-            println!("updated m{id}");
+            let note = NewNote {
+                text,
+                ..NewNote::default()
+            };
+            let new = store.update(id, Author::User, note)?.id();
+            println!("{new} takes the place of {id}");
         }
         Command::Forget { id } => {
-            store.forget(id)?;
-            println!("forgot m{id}");
+            store.forget(id, Author::User)?;
+            println!("forgot {id}");
         }
-        Command::Compact => {
-            store.compact()?;
-            println!("compacted {}", store.path().display());
-        }
-        Command::Hook => {
-            if let Some(answer) = hook::answer(&mut store, scope(false), io::stdin())? {
-                println!("{answer}");
+        Command::History { query, limit, all } => {
+            let steps = store.history(&query, scope(all), limit)?;
+            for step in &steps {
+                println!("{}", step.line(400));
+            }
+            if steps.is_empty() {
+                println!("no steps found");
             }
         }
-        Command::Serve => mcp::serve(store, project)?,
+        Command::Tasks => println!("{}", show::tasks(&store.open_tasks(scope(false))?)),
+        Command::Due { all, json } => {
+            let (due, next) = store.due(scope(false))?;
+            let open = if all {
+                store.open_obligations(scope(false))?
+            } else {
+                Vec::new()
+            };
+            if json {
+                println!("{}", json!({"due": due, "open": open, "next": next}));
+            } else if !due.is_empty() || !open.is_empty() {
+                println!("{}", show::obligations(&due, &open));
+            }
+            if due.is_empty() {
+                status = ExitCode::from(1);
+            }
+        }
+        Command::Once {
+            key,
+            again,
+            command,
+        } => status = once::run(&mut store, &context, &key, again, &command)?,
+        Command::Job { key, state } => {
+            let state = match state {
+                StateArgument::Done => JobState::Done,
+                StateArgument::NotDone => JobState::NotDone,
+                StateArgument::Unknown => JobState::Unknown,
+            };
+            let job = store.finish(&context, Author::User, &key, state, None)?;
+            println!("{:?} is {}", job.key, job.state.name());
+        }
+        Command::Links { what } => {
+            for (origin, kind, target) in store.links(&what)? {
+                println!("{origin} {kind} {target}");
+            }
+        }
+        Command::Erase {
+            what,
+            matching,
+            forgotten,
+            yes,
+        } => {
+            let request = EraseRequest {
+                what,
+                matching,
+                forgotten,
+            };
+            return erase(&mut store, &request, yes);
+        }
+        Command::Status => show_status(&mut store)?,
+        Command::Tool { name, input } => {
+            let input = match input {
+                Some(input) => input,
+                None => standard_input()?,
+            };
+            let reply = tools::call(&mut store, &context, &name, read_json(&input)?)?;
+            println!("{}", reply.data);
+        }
+        Command::Serve => {
+            mcp::serve(store, context)?;
+            return Ok(status);
+        }
+        Command::Hook | Command::Agent { .. } | Command::Tools | Command::Ontology => {
+            unreachable!("they were handled above")
+        }
+    }
+    for told in store.refresh()? {
+        eprintln!("alwaysmem: {told}");
+    }
+    Ok(status)
+}
+
+/// Answers an agent. It always gets JSON, and it may always go on, unless we can't tell
+/// whether a job with a key was done before.
+fn agent(
+    open: impl FnOnce() -> Result<Store>,
+    project: Option<String>,
+    moment: MomentArgument,
+) -> Result<ExitCode> {
+    let moment = match moment {
+        MomentArgument::Wake => Moment::Wake,
+        MomentArgument::Message => Moment::Message,
+        MomentArgument::Before => Moment::Before,
+        MomentArgument::After => Moment::After,
+        MomentArgument::End => Moment::End,
+    };
+    let text = standard_input()?;
+    let answer = || -> Result<Value> {
+        let mut input: Input = serde_json::from_value(read_json(&text)?)?;
+        input.project = input.project.or(project);
+        let mut store = open()?;
+        let mut answer = serde_json::to_value(store.moment(moment, input)?)?;
+        if matches!(moment, Moment::Wake | Moment::End) {
+            let told = store.refresh()?;
+            if !told.is_empty() {
+                answer["told"] = json!(told);
+            }
+        }
+        Ok(answer)
+    };
+    match answer() {
+        Ok(answer) => {
+            println!("{answer}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Err(error) => {
+            let has_key = moment == Moment::Before && text.contains("\"key\"");
+            let mut answer = json!({"context": "", "allow": !has_key, "error": error.to_string()});
+            if has_key {
+                answer["reason"] =
+                    "the memory can't tell whether this job was done before, so don't do it now"
+                        .into();
+            }
+            println!("{answer}");
+            Err(error)
+        }
+    }
+}
+
+fn erase(store: &mut Store, request: &EraseRequest, yes: bool) -> Result<ExitCode> {
+    let plan = store.plan_erase(request)?;
+    println!("These texts will be destroyed, and nothing can bring them back:");
+    for (id, line) in &plan.events {
+        println!("  k-{id} {line}");
+    }
+    let list = |refs: &[Ref]| {
+        refs.iter()
+            .map(Ref::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    if !plan.withdrawn.is_empty() {
+        println!(
+            "Nothing else shows these notes to be true, so agents won't get them any more: {}",
+            list(&plan.withdrawn)
+        );
+    }
+    if !plan.kept.is_empty() {
+        println!(
+            "These notes in use say the same and stay. Name them too to erase them: {}",
+            list(&plan.kept)
+        );
+    }
+    if !plan.keys.is_empty() {
+        println!(
+            "Nobody will remember these jobs, so they could be done once more: {}",
+            plan.keys.join(", ")
+        );
+    }
+    println!(
+        "Copies outside of {} stay: the agent's own transcripts, backups, and what was sent to a model.",
+        store.directory().display()
+    );
+    if !yes {
+        print!("Erase? [y/N] ");
+        io::stdout().flush()?;
+        let mut answer = String::new();
+        io::stdin().read_line(&mut answer)?;
+        if !["y", "yes", "e", "evet"].contains(&answer.trim().to_lowercase().as_str()) {
+            println!("nothing was erased");
+            return Ok(ExitCode::from(1));
+        }
+    }
+    for left in store.erase(&plan)? {
+        eprintln!("alwaysmem: {left}");
+    }
+    println!("erased {} texts", plan.events.len());
+    Ok(ExitCode::SUCCESS)
+}
+
+fn show_status(store: &mut Store) -> Result<()> {
+    println!("memory: {}", store.directory().display());
+    println!(
+        "notes: {}",
+        store.recent(Scope::Everything, usize::MAX)?.len()
+    );
+    println!("open tasks: {}", store.open_tasks(Scope::Everything)?.len());
+    println!("due: {}", store.due(Scope::Everything)?.0.len());
+    println!("preferences: {}", store.preferences_path().display());
+    for (id, text) in store.suggestions()? {
+        println!("an agent suggests ({id}): {text}");
+    }
+    for note in store.withdrawn()? {
+        println!(
+            "withdrawn, since its sources were erased: {} {}",
+            note.id, note.text
+        );
     }
     Ok(())
+}
+
+fn open(directory: Option<PathBuf>) -> Result<Store> {
+    let directory = match directory {
+        Some(directory) => directory,
+        None => default_directory()?,
+    };
+    // Lets a test live through a month in a minute.
+    let clock = match env::var("ALWAYSMEM_NOW") {
+        Ok(now) => {
+            let now: u64 = now
+                .parse()
+                .map_err(|_| "ALWAYSMEM_NOW has to be in milliseconds since 1970")?;
+            Box::new(move || now)
+        }
+        Err(_) => clock::system(),
+    };
+    Ok(Store::open_with(directory, clock)?)
+}
+
+fn standard_input() -> Result<String> {
+    let mut text = String::new();
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// Nothing at all is as good as `{}`.
+fn read_json(text: &str) -> Result<Value> {
+    if text.trim().is_empty() {
+        return Ok(json!({}));
+    }
+    serde_json::from_str(text).map_err(|error| format!("the input is no JSON: {error}").into())
 }
 
 fn default_directory() -> Result<PathBuf> {
@@ -148,10 +509,11 @@ fn default_directory() -> Result<PathBuf> {
         .join("alwaysmem"))
 }
 
-/// The root of the Git repository that we are in, or else the current folder.
-fn project() -> Option<String> {
+/// The root of the Git repository around a folder, or else the folder itself.
+fn project_at(folder: Option<PathBuf>) -> Option<String> {
     let start = env::var_os("CLAUDE_PROJECT_DIR")
         .map(PathBuf::from)
+        .or(folder)
         .or_else(|| env::current_dir().ok())?;
     let start = start.canonicalize().ok()?;
     let root = start
@@ -159,83 +521,4 @@ fn project() -> Option<String> {
         .find(|folder| folder.join(".git").exists())
         .unwrap_or(&start);
     Some(root.to_string_lossy().into_owned())
-}
-
-/// Reads `m12`, or just `12`.
-fn parse_id(text: &str) -> std::result::Result<u64, String> {
-    text.strip_prefix('m')
-        .unwrap_or(text)
-        .parse()
-        .map_err(|_| format!("{text:?} is no id. Ids look like m12"))
-}
-
-fn describe_added(added: Added) -> String {
-    match added {
-        Added::New(id) => format!("saved as m{id}"),
-        Added::Existing(id) => format!("already saved as m{id}"),
-    }
-}
-
-fn show(memories: &[Memory]) -> String {
-    if memories.is_empty() {
-        return "no memories found".to_owned();
-    }
-    let show_one = |memory: &Memory| {
-        let project = memory.project.as_deref().unwrap_or("global");
-        let tags: String = memory.tags.iter().map(|tag| format!(" #{tag}")).collect();
-        format!(
-            "[m{}] {} {project}{tags}\n{}",
-            memory.id,
-            date(memory.updated_at),
-            memory.text
-        )
-    };
-    memories
-        .iter()
-        .map(show_one)
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// The UTC date, by Howard Hinnant's `civil_from_days`.
-fn date(milliseconds: u64) -> String {
-    let days = milliseconds / 86_400_000 + 719_468; // Since March 1 of year 0.
-    let (era, day_of_era) = (days / 146_097, days % 146_097);
-    let year_of_era =
-        (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_from_march = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_from_march + 2) / 5 + 1;
-    let month = if month_from_march < 10 {
-        month_from_march + 3
-    } else {
-        month_from_march - 9
-    };
-    let year = era * 400 + year_of_era + u64::from(month <= 2);
-    format!("{year:04}-{month:02}-{day:02}")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn dates() {
-        for (seconds, wanted) in [
-            (0, "1970-01-01"),
-            (951_782_399, "2000-02-28"),
-            (951_782_400, "2000-02-29"),
-            (951_868_800, "2000-03-01"),
-            (1_735_689_599, "2024-12-31"),
-            (1_735_689_600, "2025-01-01"),
-        ] {
-            assert_eq!(date(seconds * 1000), wanted);
-        }
-    }
-
-    #[test]
-    fn ids() {
-        assert_eq!((parse_id("m12"), parse_id("12")), (Ok(12), Ok(12)));
-        assert!(parse_id("x12").is_err() && parse_id("m").is_err() && parse_id("-1").is_err());
-    }
 }

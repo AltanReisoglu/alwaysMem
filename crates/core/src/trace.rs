@@ -1,0 +1,455 @@
+//! The steps of an agent: what it was told, what it did, and what came of it.
+
+use std::collections::{BTreeSet, HashSet};
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::error::{Error, Result};
+use crate::event::{Body, Envelope, Kind, Ref};
+use crate::ontology::LinkKind;
+use crate::search::{fold, wanted};
+use crate::store::{Store, floor};
+use crate::view::{self, link};
+use crate::{Scope, clock};
+use crate::{notes, obligations};
+
+/// More text than this of one step isn't searched.
+const MOST_SEARCHED: usize = 64 * 1024;
+const MOST_VALUES: usize = 300;
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Step {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool: Option<String>,
+    /// Tells apart the calls of the same tool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub call: Option<String>,
+    /// The key of the job that this step does.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub input: Value,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub output: Value,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub reads: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub writes: Vec<String>,
+    /// The task that it belongs to, if the agent said so.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub task: Option<Ref>,
+    /// Why the agent woke up, such as `resume`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+}
+
+/// A step as it is told again.
+#[derive(Clone, Debug, Serialize)]
+pub struct Recorded {
+    pub id: Ref,
+    pub at: u64,
+    pub kind: Kind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ok: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent: Option<String>,
+    #[serde(flatten)]
+    pub step: Step,
+}
+
+impl Recorded {
+    /// One line of at most about `room` characters.
+    pub fn line(&self, room: usize) -> String {
+        let step = &self.step;
+        let mut parts = Vec::new();
+        if let Some(tool) = &step.tool {
+            parts.push(format!("{tool}: {}", brief(&step.input, room / 2)));
+        }
+        if let Some(text) = &step.text {
+            parts.push(cut(text, room / 2));
+        }
+        if self.kind == Kind::After {
+            let output = brief(&step.output, room / 2);
+            if !output.is_empty() {
+                parts.push(format!("→ {output}"));
+            }
+        }
+        let how = match (self.kind, self.ok) {
+            (Kind::Message, _) => "message",
+            (Kind::Wake, _) => "woke up",
+            (Kind::End, _) => "answer",
+            (Kind::Before, _) => "started",
+            (_, Some(true)) => "ok",
+            (_, Some(false)) => "failed",
+            (_, None) => "done",
+        };
+        format!(
+            "{} {} {how}  {}",
+            self.id,
+            clock::local(self.at),
+            parts.join(" ")
+        )
+    }
+}
+
+/// The texts in a value, on one line.
+pub(crate) fn brief(value: &Value, room: usize) -> String {
+    let mut texts = Vec::new();
+    collect(value, &mut |text| texts.push(text.to_owned()));
+    cut(&texts.join(" "), room)
+}
+
+/// Keeps the start and the end, since errors tend to be at the end.
+pub(crate) fn cut(text: &str, room: usize) -> String {
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let length = text.chars().count();
+    if length <= room {
+        return text;
+    }
+    let start: String = text.chars().take(room * 2 / 3).collect();
+    let end: String = text.chars().skip(length - room / 3).collect();
+    format!("{start} … {end}")
+}
+
+fn collect(value: &Value, each: &mut impl FnMut(&str)) {
+    match value {
+        Value::String(text) => each(text),
+        Value::Number(number) => each(&number.to_string()),
+        Value::Array(values) => values.iter().for_each(|value| collect(value, each)),
+        Value::Object(fields) => fields.values().for_each(|value| collect(value, each)),
+        _ => {}
+    }
+}
+
+pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()> {
+    let step: Step = serde_json::from_value(body.data.clone()).unwrap_or_default();
+    let origin = format!("k-{}", event.id);
+    let run = body.context.run();
+
+    let mut text = String::new();
+    let mut add = |part: &str| {
+        if text.len() < MOST_SEARCHED {
+            text.push_str(&part[..floor(part, MOST_SEARCHED)]);
+            text.push('\n');
+        }
+    };
+    step.tool
+        .iter()
+        .chain(&step.text)
+        .for_each(|part| add(part));
+    collect(&step.input, &mut add);
+    collect(&step.output, &mut add);
+    db.prepare_cached("INSERT INTO trace (rowid, text) VALUES (?1, ?2)")?
+        .execute(params![event.id, fold(&text)])?;
+
+    if event.kind == Kind::Wake {
+        // Whatever the agent saw before may be gone from its context.
+        db.prepare_cached("DELETE FROM shown WHERE run = ?1")?
+            .execute([&run])?;
+    }
+    for what in &event.shown {
+        db.prepare_cached("INSERT OR REPLACE INTO shown VALUES (?1, ?2, ?3)")?
+            .execute(params![run, what.to_string(), event.id])?;
+        if let Ref::Event(number) = what {
+            db.prepare_cached("DELETE FROM open_step WHERE event = ?1")?
+                .execute([number])?;
+        }
+    }
+
+    let current: Option<String> = view::meta(db, &format!("task\n{run}"))?;
+    if let Some(task) = step.task.map(|task| task.to_string()).or(current) {
+        link(db, &origin, LinkKind::PartOf.name(), &task)?;
+    }
+
+    let mut has_input = matches!(event.kind, Kind::Before);
+    if event.kind == Kind::After {
+        let started = open_step(db, &run, &step)?;
+        has_input = started.is_none();
+        if let Some(started) = started {
+            link(
+                db,
+                &origin,
+                LinkKind::ResultOf.name(),
+                &format!("k-{started}"),
+            )?;
+            db.prepare_cached("DELETE FROM open_step WHERE event = ?1")?
+                .execute([started])?;
+        }
+        let project = body.context.project.as_deref();
+        for (kind, paths) in [
+            (LinkKind::Read, &step.reads),
+            (LinkKind::Wrote, &step.writes),
+        ] {
+            for path in paths {
+                link(db, &origin, kind.name(), &file(project, path))?;
+            }
+        }
+    }
+    if event.kind == Kind::Before {
+        db.prepare_cached("INSERT INTO open_step VALUES (?1, ?2, ?3, ?4, ?5, ?6)")?
+            .execute(params![
+                event.id,
+                run,
+                step.call,
+                step.tool,
+                body.context.project,
+                step.key
+            ])?;
+    }
+
+    if let Some(key) = &step.key {
+        let project = body.context.project.as_deref();
+        obligations::settle(db, event, project, key, step.tool.as_deref())?;
+    }
+
+    // Where did the values in this input come from?
+    if has_input {
+        for value in values(&step.input) {
+            let from: Option<Option<u64>> = db
+                .prepare_cached("SELECT event FROM seen_value WHERE run = ?1 AND value = ?2")?
+                .query_row([&run, &value], |row| row.get(0))
+                .optional()?;
+            match from {
+                Some(Some(from)) => link(
+                    db,
+                    &origin,
+                    LinkKind::SameValue.name(),
+                    &format!("k-{from}"),
+                )?,
+                Some(None) => {}
+                // The agent knew it already, so a later output is not where it comes from.
+                None => remember_value(db, &run, &value, None)?,
+            }
+        }
+    }
+    if event.kind == Kind::After {
+        for value in values(&step.output) {
+            remember_value(db, &run, &value, Some(event.id))?;
+        }
+    }
+    if event.kind == Kind::Message {
+        for value in values(&Value::from(step.text.unwrap_or_default())) {
+            remember_value(db, &run, &value, Some(event.id))?;
+        }
+    }
+    Ok(())
+}
+
+/// The key of the job that began with the step that this one is the result of.
+pub(crate) fn open_job(db: &Connection, run: &str, step: &Step) -> Result<Option<String>> {
+    let Some(started) = open_step(db, run, step)? else {
+        return Ok(None);
+    };
+    Ok(db
+        .prepare_cached("SELECT job FROM open_step WHERE event = ?1")?
+        .query_row([started], |row| row.get(0))?)
+}
+
+/// The step that this one is the result of.
+fn open_step(db: &Connection, run: &str, step: &Step) -> Result<Option<u64>> {
+    Ok(db
+        .prepare_cached(
+            "SELECT event FROM open_step WHERE run = ?1 AND call IS ?2 AND tool IS ?3
+             ORDER BY event DESC LIMIT 1",
+        )?
+        .query_row(params![run, step.call, step.tool], |row| row.get(0))
+        .optional()?)
+}
+
+/// Steps that began in this project and never got a result, oldest first.
+pub(crate) fn unfinished(db: &Connection, project: Option<&str>) -> Result<Vec<u64>> {
+    let mut statement =
+        db.prepare_cached("SELECT event FROM open_step WHERE project IS ?1 ORDER BY event")?;
+    let rows = statement.query_map([project], |row| row.get(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn remember_value(db: &Connection, run: &str, value: &str, from: Option<u64>) -> Result<()> {
+    db.prepare_cached("INSERT OR IGNORE INTO seen_value VALUES (?1, ?2, ?3)")?
+        .execute(params![run, value, from])?;
+    Ok(())
+}
+
+fn file(project: Option<&str>, path: &str) -> String {
+    match project {
+        Some(project) if !path.starts_with('/') && project.starts_with('/') => {
+            format!("file:{project}/{}", path.trim_start_matches("./"))
+        }
+        _ => format!("file:{path}"),
+    }
+}
+
+/// Paths, addresses and identities: exact enough that seeing one twice is no accident.
+fn values(value: &Value) -> BTreeSet<String> {
+    let mut found = BTreeSet::new();
+    collect(value, &mut |text| {
+        let ends = |c: char| c.is_whitespace() || "\"'`()[]{}<>,;|=".contains(c);
+        for token in text.split(ends) {
+            if found.len() >= MOST_VALUES {
+                return;
+            }
+            let token = token.trim_matches(|c: char| ".:!?-#".contains(c));
+            let has = |test: fn(char) -> bool| token.chars().any(test);
+            let exact = has(|c| c.is_ascii_digit()) && has(|c| c.is_alphabetic() || c == '.')
+                || token.trim_matches('/').contains('/')
+                || token.len() >= 6 && token.bytes().all(|byte| byte.is_ascii_digit());
+            if (6..=200).contains(&token.len()) && exact && !token.starts_with("//") {
+                found.insert(token.to_owned());
+            }
+        }
+    });
+    found
+}
+
+impl Store {
+    /// Steps that match the query, best first. Without words to look for, the latest first.
+    pub fn history(&mut self, query: &str, scope: Scope, limit: usize) -> Result<Vec<Recorded>> {
+        let terms: Vec<String> = wanted(query)
+            .into_iter()
+            .map(|word| {
+                // Endings change, so look for how the word begins.
+                let length = word.chars().count();
+                let keep = if length >= 5 { length - 1 } else { length };
+                format!("\"{}\"*", word.chars().take(keep).collect::<String>())
+            })
+            .collect();
+        let (all, project) = scope.parts();
+        // Some of them may turn out to be hidden.
+        let most = limit.saturating_add(50);
+        let ids: Vec<u64> = self.read(|db| {
+            let read = |row: &rusqlite::Row| row.get(0);
+            let ids = if terms.is_empty() {
+                db.prepare_cached(
+                    "SELECT id FROM event WHERE kind IN ('message', 'before', 'after', 'end')
+                     AND (?1 OR project IS ?2) ORDER BY id DESC LIMIT ?3",
+                )?
+                .query_map(params![all, project, most], read)?
+                .collect::<rusqlite::Result<_>>()
+            } else {
+                db.prepare_cached(
+                    "SELECT event.id FROM trace JOIN event ON event.id = trace.rowid
+                     WHERE trace MATCH ?4 AND (?1 OR project IS ?2) ORDER BY trace.rank, event.id DESC LIMIT ?3",
+                )?
+                .query_map(params![all, project, most, terms.join(" OR ")], read)?
+                .collect::<rusqlite::Result<_>>()
+            };
+            Ok(ids?)
+        })?;
+        self.recorded(&ids, limit)
+    }
+
+    /// One step, whole.
+    pub fn step(&mut self, what: Ref) -> Result<Recorded> {
+        let Ref::Event(number) = what else {
+            return Error::invalid(format!("{what} is no step. Steps look like k-12"));
+        };
+        self.recorded(&[number], 1)?
+            .pop()
+            .ok_or(Error::NotFound(what))
+    }
+
+    /// Reads steps again, without those that were erased or that repeat a forgotten note.
+    pub(crate) fn recorded(&mut self, ids: &[u64], limit: usize) -> Result<Vec<Recorded>> {
+        let (rows, hidden) = self.read(|db| {
+            let mut statement = db.prepare_cached(
+                "SELECT at, kind, ok, content FROM event WHERE id = ?1
+                 AND kind IN ('wake', 'message', 'before', 'after', 'end')",
+            )?;
+            let mut rows = Vec::new();
+            for id in ids {
+                let row = statement
+                    .query_row([id], |row| {
+                        let kind: String = row.get(1)?;
+                        Ok((*id, row.get(0)?, kind, row.get(2)?, row.get(3)?))
+                    })
+                    .optional()?;
+                rows.extend(row);
+            }
+            Ok((rows, notes::hidden_texts(db)?))
+        })?;
+        let mut found = Vec::new();
+        for (id, at, kind, ok, content) in rows {
+            if found.len() >= limit {
+                break;
+            }
+            let content: Option<String> = content;
+            let Some(body) = self.body(content.as_deref())? else {
+                continue;
+            };
+            if repeats(&body.data, &hidden) {
+                continue;
+            }
+            found.push(Recorded {
+                id: Ref::Event(id),
+                at,
+                kind: serde_json::from_value(Value::from(kind)).unwrap_or(Kind::After),
+                ok,
+                project: body.context.project,
+                session: body.context.session,
+                agent: body.context.agent,
+                step: serde_json::from_value(body.data).unwrap_or_default(),
+            });
+        }
+        Ok(found)
+    }
+
+    /// The links from and to something, such as `n-12` or `file:/full/path`.
+    pub fn links(&mut self, what: &str) -> Result<Vec<(String, String, String)>> {
+        self.read(|db| {
+            let mut statement = db.prepare_cached(
+                "SELECT origin, kind, target FROM link WHERE origin = ?1 OR target = ?1
+                 ORDER BY origin, kind, target LIMIT 200",
+            )?;
+            let rows =
+                statement.query_map([what], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            Ok(rows.collect::<rusqlite::Result<_>>()?)
+        })
+    }
+}
+
+/// Whether any of the folded texts is in the value.
+pub(crate) fn repeats(value: &Value, folded: &HashSet<String>) -> bool {
+    if folded.is_empty() {
+        return false;
+    }
+    let mut found = false;
+    collect(value, &mut |text| {
+        if !found {
+            let text = fold(text);
+            found = folded.iter().any(|hidden| text.contains(hidden));
+        }
+    });
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn exact_values() {
+        let found = values(&Value::from(
+            "Sunucu 10.0.0.12:5433 adresinde, dosya src/giris.rs, PR #184220 ve sürüm v2.10.3. Toplam 42 test geçti.",
+        ));
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            ["10.0.0.12:5433", "184220", "src/giris.rs", "v2.10.3"]
+        );
+    }
+
+    #[test]
+    fn cuts_the_middle() {
+        assert_eq!(cut("kısa  metin\n", 20), "kısa metin");
+        let long = cut(&format!("baş {} son", "x".repeat(100)), 30);
+        assert!(long.starts_with("baş") && long.ends_with("son") && long.chars().count() < 40);
+    }
+}
