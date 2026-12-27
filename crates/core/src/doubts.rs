@@ -44,15 +44,20 @@ pub(crate) fn mark(db: &Connection, notes: &mut [Note]) -> Result<()> {
 
 /// What the second agent wrote later on, and holds against this note.
 fn newer(db: &Connection, note: &Note) -> Result<Option<String>> {
-    let row: Option<(u64, String)> = db
+    let row: Option<(u64, String, bool)> = db
         .prepare_cached(
-            "SELECT heard_note.id, link.kind FROM link JOIN heard_note ON 'n-' || heard_note.id = link.origin
-             WHERE link.target = ?1 AND link.kind IN ('supersedes?', 'contradicts?') AND heard_note.state = 'active'
-             ORDER BY heard_note.id DESC LIMIT 1",
+            "SELECT note.id, link.kind, EXISTS (SELECT 1 FROM heard_note WHERE heard_note.id = note.id)
+             FROM link JOIN note ON 'n-' || note.id = link.origin
+             WHERE link.target = ?1 AND link.kind IN ('supersedes?', 'contradicts?') AND note.state = 'active'
+             ORDER BY note.id DESC LIMIT 1",
         )?
-        .query_row([note.id.to_string()], |row| Ok((row.get(0)?, row.get(1)?)))
+        .query_row([note.id.to_string()], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
         .optional()?;
-    Ok(row.map(|(id, kind)| match kind.as_str() {
+    Ok(row.map(|(id, kind, is_heard)| match kind.as_str() {
+        // It is better to know that something is out of date than to go on telling it.
+        _ if !is_heard => "something newer is known that isn't for everybody".to_owned(),
         "supersedes?" => format!("n-{id} is newer and may have taken its place"),
         _ => format!("n-{id} says otherwise"),
     }))

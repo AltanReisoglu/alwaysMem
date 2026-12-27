@@ -14,7 +14,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use alwaysmem_core::{
-    Began, Context, Errand, Plan, Problem, Purse, Question, Reader, Store, Strength, Why, clock,
+    Began, Context, Errand, Open, Plan, Problem, Purse, Question, Reader, Store, Strength, Why,
+    clock,
 };
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -45,6 +46,13 @@ pub enum WatchCommand {
         /// Also read what happened before it was turned on, bit by bit and within the same limit
         #[arg(long)]
         past: bool,
+        /// What it may tell everybody of a talk with one person, such as "prices, opening hours". An empty text
+        /// opens only what a person asks to tell everybody. Without this it opens nothing
+        #[arg(long)]
+        open: Option<String>,
+        /// Whose word counts for everybody then, as their names stand in `--person`. By default everybody's
+        #[arg(long, requires = "open")]
+        open_from: Option<String>,
     },
     /// Stop it. What it wrote stays
     Off,
@@ -82,6 +90,9 @@ pub struct Settings {
     /// Which model does that.
     #[serde(default)]
     pub writer: Writer,
+    /// What of a talk with one person it may tell everybody. Without it, nothing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open: Option<Open>,
     /// How long the first agent waits before work that others will notice.
     #[serde(default = "patience")]
     pub patience_seconds: f64,
@@ -128,6 +139,7 @@ impl Default for Settings {
             hints: true,
             notes: true,
             writer: Writer::Small,
+            open: None,
             patience_seconds: patience(),
             idle_minutes: idle_minutes(),
             small: Model::claude("claude-haiku-5-5", 0.02),
@@ -184,6 +196,7 @@ impl Settings {
             small: reader(&self.small),
             strong: reader(&self.strong),
             speaks: self.hints,
+            open: self.open.clone(),
             writes: self.notes,
             writer: match self.writer {
                 Writer::Small => Strength::Small,
@@ -247,7 +260,12 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
     let directory = store.directory().to_owned();
     let mut settings = Settings::read(&directory)?;
     match command {
-        WatchCommand::On { daily, past } => {
+        WatchCommand::On {
+            daily,
+            past,
+            open,
+            open_from,
+        } => {
             if let Some(daily) = daily {
                 if !daily.is_finite() || *daily < 0.0 {
                     return Err("--daily takes dollars, such as 0.25".into());
@@ -259,6 +277,12 @@ pub fn run(store: &mut Store, command: &WatchCommand) -> Result<()> {
             }
             if *past {
                 settings.since = 0;
+            }
+            if let Some(topics) = open {
+                settings.open = Some(Open {
+                    topics: list(topics),
+                    from: open_from.as_deref().map(list).unwrap_or_default(),
+                });
             }
             settings.on = true;
             settings.write(&directory)?;
@@ -494,4 +518,13 @@ fn folder(directory: &Path) -> Result<PathBuf> {
     let folder = directory.join("watcher");
     fs::create_dir_all(&folder)?;
     Ok(folder)
+}
+
+/// The parts between the commas.
+fn list(text: &str) -> Vec<String> {
+    let parts = text.split(',').map(str::trim);
+    parts
+        .filter(|part| !part.is_empty())
+        .map(str::to_owned)
+        .collect()
 }

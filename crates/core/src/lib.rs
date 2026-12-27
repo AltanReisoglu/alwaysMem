@@ -20,6 +20,7 @@ mod log;
 mod notes;
 mod obligations;
 pub mod ontology;
+mod open;
 mod origin;
 mod packet;
 mod people;
@@ -49,6 +50,7 @@ pub use notes::{Added, MAX_TEXT_BYTES, NewNote, Note, NoteKind, Proposal, Scope}
 pub use obligations::{
     Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,
 };
+pub use open::Open;
 pub use packet::{DEFAULT_ROOM, describe_task};
 pub use people::Listener;
 pub use reflex::{Hint, Rule};

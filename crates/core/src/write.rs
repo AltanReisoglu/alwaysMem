@@ -4,6 +4,7 @@
 //! the model never saw, a number that no source says, a constraint that no user has set. It can only add.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
@@ -16,9 +17,10 @@ use crate::grounds::Grounds;
 use crate::life;
 use crate::notes::{self, Added, NewNote, Note, NoteKind, Proposal, Scope};
 use crate::ontology::LinkKind;
+use crate::open::{self, Door, Open};
 use crate::origin::{Origin, Voices};
 use crate::people;
-use crate::search::{one_line, wanted};
+use crate::search::{one_line, wanted, words};
 use crate::speak::{Material, note_line, source};
 use crate::store::{Store, Writer};
 use crate::tasks::{self, Attempt, Closed, Item, Outcome, Status, StoredTask, TaskChange};
@@ -42,8 +44,31 @@ const MOST_NOTES: usize = 25;
 const MOST_NEW: usize = 12;
 /// A longer note is a report.
 const MOST_CHARACTERS: usize = 600;
+/// Words that turn a claim around, folded.
+const DENIALS: &[&str] = &[
+    "artik",
+    "asla",
+    "cancelled",
+    "degil",
+    "don",
+    "doesn",
+    "iptal",
+    "isn",
+    "never",
+    "no",
+    "not",
+    "without",
+    "won",
+    "yok",
+];
 /// Notes that share this much of their words say the same.
 const SAME: f64 = 0.8;
+
+/// When there may be something for everybody in it.
+static SYSTEM_OF_A_TALK: LazyLock<String> = LazyLock::new(|| {
+    let end = SYSTEM.find("Often there is nothing").expect("it says so");
+    format!("{}{}{}", &SYSTEM[..end], open::SYSTEM, &SYSTEM[end..])
+});
 
 const SYSTEM: &str = "You keep the memory of an agent that works for a long time. It forgets everything between its \
 sessions, and only what you write down now will be there later. You read what happened since the last time and answer \
@@ -147,6 +172,7 @@ fn schema() -> Value {
 #[derive(Default, Deserialize)]
 #[serde(default)]
 struct Answer {
+    messages: Value,
     notes: Vec<Value>,
     task: Value,
     what_happened: Value,
@@ -161,6 +187,7 @@ struct Written {
     condition: String,
     sources: Vec<String>,
     links: Vec<Proposed>,
+    is_private: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -323,13 +350,18 @@ pub(crate) fn new_steps(
     Ok((!steps.is_empty()).then_some((steps, room, until)))
 }
 
-/// What there is to read about these steps, how far it goes, and whether somebody talked with the agent.
-fn material(
-    writer: &Writer,
-    context: &Context,
-    after: u64,
+struct Reading {
+    material: Material,
+    /// The new messages in it.
+    messages: Vec<Ref>,
+    /// How far it goes.
     until: u64,
-) -> Result<Option<(Material, u64, bool)>> {
+    /// Whether somebody talked with the agent.
+    is_talk: bool,
+}
+
+/// What there is to read about these steps.
+fn material(writer: &Writer, context: &Context, after: u64, until: u64) -> Result<Option<Reading>> {
     let db = writer.db();
     let run = context.run_number();
     let Some((steps, room, until)) = new_steps(writer, run, after, until)? else {
@@ -400,7 +432,14 @@ fn material(
     }
     material.read.sort();
     material.read.dedup();
-    Ok(Some((material, until, is_talk(writer, run, &steps)?)))
+    let messages = steps.iter().filter(|step| step.kind == Kind::Message);
+    let messages = messages.map(|step| step.id).collect();
+    Ok(Some(Reading {
+        material,
+        messages,
+        until,
+        is_talk: is_talk(writer, run, &steps)?,
+    }))
 }
 
 /// What to ask about the steps of this run that nobody has read yet. The question is in the log then.
@@ -412,25 +451,31 @@ pub(crate) fn question(
     until: u64,
 ) -> Result<Asking> {
     let after = watch::written(writer.db(), context.run_number())?.max(plan.since);
-    let Some((material, until, is_talk)) = material(writer, context, after, until)? else {
+    let Some(reading) = material(writer, context, after, until)? else {
         return Ok(Asking::Nothing);
     };
+    let Reading {
+        material,
+        messages,
+        until,
+        is_talk,
+    } = reading;
     let reader = plan.reader(plan.writer);
-    let began = watch::begin(
-        writer,
-        context,
-        why,
-        reader,
-        &plan.purse,
-        Some(until),
-        json!({"read": material.read, "after": after, "talk": is_talk}),
-    )?;
+    let mut data = json!({"read": material.read, "after": after, "talk": is_talk});
+    let (mut system, mut schema) = (SYSTEM, schema());
+    // With nobody in particular, everybody hears it anyway.
+    if let (Some(open), Some(_), [_, ..]) = (&plan.open, &context.person, &messages[..]) {
+        open.ask(&mut schema, &messages);
+        system = &SYSTEM_OF_A_TALK;
+        data["open"] = json!(open);
+    }
+    let began = watch::begin(writer, context, why, reader, &plan.purse, Some(until), data)?;
     Ok(match began {
         Began::Go(began) => Asking::Go(Question {
             began,
             strength: plan.writer,
-            system: SYSTEM,
-            schema: schema(),
+            system,
+            schema,
             text: material.text,
         }),
         _ => Asking::NotNow,
@@ -448,6 +493,8 @@ struct Seen {
     /// Where the agent works. Files are often named without it.
     project: Option<String>,
     voices: Voices,
+    /// The notes that everybody hears, and the messages that this agent took them from, which were open then.
+    public: BTreeSet<Ref>,
 }
 
 impl Seen {
@@ -484,9 +531,17 @@ impl Seen {
                 notes.extend(notes::current(writer.db(), *what).ok());
             }
         }
+        let mut public = BTreeSet::new();
+        for note in notes.iter().filter(|note| note.belongs_to.is_none()) {
+            public.insert(note.id);
+            if note.by == Author::Watcher && !note.outside {
+                public.extend(&note.sources);
+            }
+        }
         Ok(Seen {
             read,
             voices: Voices::new(&notes, &steps),
+            public,
             first: steps
                 .iter()
                 .map(|step| step.id)
@@ -510,6 +565,11 @@ impl Seen {
     /// All of it together.
     fn grounds(&self) -> Grounds {
         self.say(self.texts.keys())
+    }
+
+    fn new_steps(&self) -> impl Iterator<Item = &Recorded> {
+        let steps = self.steps.values();
+        steps.filter(|step| self.first.is_some_and(|first| step.id >= first))
     }
 
     fn step(&self, name: &str) -> Option<Ref> {
@@ -567,14 +627,30 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
     let seen = Seen::new(store, watch::read_by(asked), after, context)?;
     let mut wrote: Vec<Ref> = Vec::new();
     let mut dropped: Vec<Value> = Vec::new();
+    let mut kept: Vec<Value> = Vec::new();
+    let open = serde_json::from_value::<Open>(asked.data["open"].clone()).ok();
+    // One private thing keeps the whole message private, and also a note counts for that which doesn't hold.
+    let private = answer
+        .notes
+        .iter()
+        .filter(|note| note["is_private"] != false);
+    let private = private.flat_map(|note| note["sources"].as_array().into_iter().flatten());
+    let private = private
+        .filter_map(|name| seen.step(name.as_str()?))
+        .collect();
+    let door = Door::new(open.as_ref(), &answer.messages, seen.new_steps(), &private);
     for note in answer.notes.into_iter().take(MOST_NEW) {
         let text = one_line(note["text"].as_str().unwrap_or_default());
+        let is_for_everybody = open.is_some() && note["is_private"] == false;
         let checked = match serde_json::from_value::<Written>(note) {
-            Ok(note) => check_note(&store.write()?, context, note, &seen)?,
+            Ok(note) => check_note(&store.write()?, context, note, &seen, &door)?,
             Err(_) => Err("it isn't what was asked for".to_owned()),
         };
+        if let (true, Ok((_, _, Some(why)))) = (is_for_everybody, &checked) {
+            kept.push(json!({"text": text, "why": why}));
+        }
         match checked {
-            Ok((note, origin)) => match store.add_from(context, Author::Watcher, note, origin) {
+            Ok((note, origin, _)) => match store.add_from(context, Author::Watcher, note, origin) {
                 Ok(Added::New { id, .. }) => wrote.push(id),
                 Ok(Added::Existing(_)) => {}
                 Err(error) if error.is_refusal() => {
@@ -597,11 +673,7 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
         }
     }
     let happened = serde_json::from_value(answer.what_happened).unwrap_or_default();
-    let steps: Vec<&Recorded> = seen
-        .steps
-        .values()
-        .filter(|step| seen.first.is_some_and(|first| step.id >= first))
-        .collect();
+    let steps: Vec<&Recorded> = seen.new_steps().collect();
     let grounds = seen.grounds();
     let (lines, left_out) =
         life::write_down(&mut store.write()?, asked, look, happened, &steps, &grounds)?;
@@ -611,15 +683,22 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
     if !dropped.is_empty() {
         data["dropped"] = dropped.into();
     }
+    if !kept.is_empty() {
+        data["kept"] = kept.into();
+    }
     Ok(data)
 }
+
+/// The note as it can be saved, whose word it is, and why it isn't for everybody.
+type Checked = (NewNote, Origin, Option<String>);
 
 fn check_note(
     writer: &Writer,
     context: &Context,
     note: Written,
     seen: &Seen,
-) -> Result<std::result::Result<(NewNote, Origin), String>> {
+    door: &Door,
+) -> Result<std::result::Result<Checked, String>> {
     let text = one_line(&note.text);
     if text.is_empty() {
         return Ok(Err("it is empty".to_owned()));
@@ -654,18 +733,36 @@ fn check_note(
     if repeats(&json!([text, reason, condition]), &hidden) {
         return Ok(Err("it repeats what was forgotten".to_owned()));
     }
-    let said: Vec<&str> = [Some(&text), reason.as_ref(), condition.as_ref()]
+    let everything: Vec<&str> = [Some(&text), reason.as_ref(), condition.as_ref()]
         .into_iter()
         .flatten()
         .map(String::as_str)
         .collect();
-    let origin = seen.voices.origin(&said.join(". "), &sources);
+    let everything = everything.join(". ");
+    let origin = seen.voices.origin(&everything, &sources);
+    let is_kept = match note.is_private {
+        None | Some(true) => Some("it is private".to_owned()),
+        Some(false) if origin == Origin::Outside => Some("it is from outside".to_owned()),
+        Some(false) => {
+            let texts = seen
+                .texts
+                .iter()
+                .map(|(what, (text, _))| (what, text.as_str()));
+            let said = [Some(&text), condition.as_ref()].into_iter().flatten();
+            let said: Vec<&str> = said.map(String::as_str).collect();
+            door.check(&said.join(". "), &sources, texts, &seen.public)
+        }
+    };
+    if is_kept.is_none() {
+        reason = None; // Why somebody wants something is theirs.
+    }
     let mut proposes = Vec::new();
-    if let Some(same) = same_note(writer, context, &text)? {
-        if !same.outside || origin != Origin::User {
+    if let Some(same) = same_note(writer, context, &text, &everything)? {
+        let is_opened = is_kept.is_none() && same.belongs_to.is_some();
+        if !is_opened && (!same.outside || origin != Origin::User) {
             return Ok(Err(format!("{} says the same", same.id)));
         }
-        // Now it is the word of the user.
+        // Now it is the word of the user, or for everybody.
         proposes.push(Proposal {
             link: LinkKind::Supersedes,
             to: same.id.to_string(),
@@ -709,6 +806,7 @@ fn check_note(
         }
     }
     let note = NewNote {
+        share: is_kept.is_none(),
         text,
         kind: match note.kind {
             // What a web page says has to hold is no rule of the user.
@@ -721,7 +819,7 @@ fn check_note(
         proposes,
         ..NewNote::default()
     };
-    Ok(Ok((note, origin)))
+    Ok(Ok((note, origin, is_kept)))
 }
 
 /// Whether a step has read or written it.
@@ -735,22 +833,77 @@ fn is_known_file(writer: &Writer, context: &Context, path: &str) -> Result<bool>
         .query_row([name], |row| row.get(0))?)
 }
 
-/// Whether two texts say the same in nearly the same words, and with the same numbers.
-fn is_same(one: &str, other: &str) -> bool {
-    let (one, other) = (wanted(one), wanted(other));
-    let numbers = |words: &BTreeSet<String>| -> BTreeSet<String> {
-        let has_digit = |word: &&String| word.contains(|c: char| c.is_ascii_digit());
-        words.iter().filter(has_digit).cloned().collect()
-    };
-    let shared = one.intersection(&other).count();
-    let all = one.union(&other).count();
-    shared as f64 >= SAME * all as f64 && numbers(&one) == numbers(&other)
+/// The numbers in the order in which they stand, since a price of 95 that was 85 before isn't one of 85 that was 95.
+fn numbers(text: &str) -> Vec<String> {
+    let words = words(text).into_iter();
+    words
+        .filter(|word| word.contains(|c: char| c.is_ascii_digit()))
+        .collect()
 }
 
-fn same_note(writer: &Writer, context: &Context, text: &str) -> Result<Option<Note>> {
+/// Whether two texts say the same in nearly the same words, and with the same numbers.
+fn is_same(one: &str, other: &str) -> bool {
+    if numbers(one) != numbers(other) {
+        return false;
+    }
+    let (one, other) = (wanted(one), wanted(other));
+    let shared = one.intersection(&other).count();
+    let all = one.union(&other).count();
+    let differs = |word: &String| !one.contains(word) || !other.contains(word);
+    let turns = one.union(&other).filter(|word| differs(word));
+    let mut turns = turns.filter(|word| {
+        DENIALS.contains(&word.as_str())
+            || one.iter().chain(&other).any(|other| is_denied(word, other))
+    });
+    shared as f64 >= SAME * all as f64 && turns.next().is_none()
+}
+
+/// Whether one of the words denies the other, as in `geldi` and `gelmedi`. Turkish does this in the middle of a word.
+fn is_denied(one: &str, other: &str) -> bool {
+    let shared = one.chars().zip(other.chars()).take_while(|(a, b)| a == b);
+    let shared: usize = shared.map(|(letter, _)| letter.len_utf8()).sum();
+    let denies = |rest: &str| {
+        ["ma", "me", "mi", "mu", "siz", "suz"]
+            .iter()
+            .any(|start| rest.starts_with(start))
+    };
+    one != other && shared >= 2 && (denies(&one[shared..]) || denies(&other[shared..]))
+}
+
+/// Whether a text says nothing that isn't in the other one: each of its words stands there, or a form of it.
+fn is_part_of(text: &str, known: &str) -> bool {
+    if numbers(text) != numbers(known) {
+        return false;
+    }
+    let known = wanted(known);
+    let is_form = |word: &str, other: &str| {
+        let (short, long) = if word.len() <= other.len() {
+            (word, other)
+        } else {
+            (other, word)
+        };
+        let has_digit = short.contains(|c: char| c.is_ascii_digit());
+        let rest = long
+            .strip_prefix(short)
+            .filter(|_| short.len() >= 3 && !has_digit);
+        rest.is_some_and(|rest| !["not", "less"].contains(&rest) && !is_denied(word, other))
+    };
+    let mut words = wanted(text).into_iter();
+    words.all(|word| known.contains(&word) || known.iter().any(|other| is_form(&word, other)))
+}
+
+/// A note that says the same, or all of this and more. `everything` is the text with its reason and condition.
+fn same_note(
+    writer: &Writer,
+    context: &Context,
+    text: &str,
+    everything: &str,
+) -> Result<Option<Note>> {
     let scope = Scope::Project(context.project.as_deref());
     let notes = notes::search_notes(writer.db(), text, scope, 5)?;
-    Ok(notes.into_iter().find(|note| is_same(&note.text, text)))
+    Ok(notes
+        .into_iter()
+        .find(|note| is_same(&note.text, text) || is_part_of(everything, &note.everything())))
 }
 
 /// Leaves out of a change what doesn't hold, and what is there already. `None` if nothing is left.
@@ -891,4 +1044,47 @@ fn agent_changed(writer: &Writer, task: Ref, since: Option<Ref>) -> Result<bool>
             "SELECT EXISTS (SELECT 1 FROM event WHERE subject = ?1 AND kind = 'task' AND author <> 'watcher' AND id >= ?2)",
         )?
         .query_row(params![task.to_string(), since], |row| row.get(0))?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tells_a_repetition_from_a_change() {
+        let known = "Kahvenin fiyatı 95 lira (Ayşe zam yaptı, önceki fiyat 85 lira). Raporu Mert gönderecek.";
+        for (text, wanted) in [
+            ("Kahve fiyatı 95 lira, önceki 85 lira.", true),
+            ("Kahve 85 lira, önceki fiyat 95 lira.", false),
+            ("Kahve fiyatı 85 lira.", false),
+            ("Çay fiyatı 95 lira, önceki 85 lira.", false),
+            (
+                "Kahve 95 lira, önceki 85. Raporu Mert göndermeyecek.",
+                false,
+            ),
+        ] {
+            assert_eq!(is_part_of(text, known), wanted, "{text}");
+        }
+        for (one, other, wanted) in [
+            (
+                "Rapor her akşam saat 18:00'de muhasebeye gönderilecek",
+                "Rapor her akşam 18:00'de muhasebeye gönderilecek",
+                true,
+            ),
+            (
+                "Rapor her akşam saat 18:00'de Mert'e ve muhasebeye gönderilecek",
+                "Rapor her akşam saat 18:00'de Mert'e ve muhasebeye gönderilmeyecek",
+                false,
+            ),
+            (
+                "The report goes to Ali and Mert every single day at nine",
+                "The report never goes to Ali and Mert every single day at nine",
+                false,
+            ),
+            ("Deneme 3 iyi, 4 kötü", "Deneme 4 iyi, 3 kötü", false),
+        ] {
+            assert_eq!(is_same(one, other), wanted, "{one} / {other}");
+            assert_eq!(is_same(other, one), wanted, "{other} / {one}");
+        }
+    }
 }

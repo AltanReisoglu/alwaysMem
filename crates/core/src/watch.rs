@@ -12,6 +12,7 @@ use crate::clock::midnight;
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::life;
+use crate::open::Open;
 use crate::people::Listener;
 use crate::reflex::{self, Rule};
 use crate::speak::{self, Said};
@@ -176,6 +177,8 @@ pub struct Plan {
     pub writes: bool,
     /// Who does that.
     pub writer: Strength,
+    /// What of a talk with one person may be told to everybody. `None` means nothing.
+    pub open: Option<Open>,
     /// How long the first agent waits for it before work that others will notice, in milliseconds.
     pub patience: u64,
 }

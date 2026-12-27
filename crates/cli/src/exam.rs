@@ -296,6 +296,7 @@ fn write(room: &Room, part: &Part, writer: Option<WriterArgument>) -> Result<()>
             looks: u64::MAX,
         },
         speaks: false,
+        open: None,
         writes: true,
         writer: writer.strength(),
         ..room.settings.plan_if_on()

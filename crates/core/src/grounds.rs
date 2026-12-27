@@ -66,6 +66,8 @@ pub(crate) struct Grounds {
     days: Vec<Date>,
     /// The months and days that are named, as in "25 September".
     named: HashSet<(i8, i8)>,
+    /// The months that are named, with or without a day.
+    months: HashSet<i8>,
 }
 
 impl Grounds {
@@ -85,6 +87,8 @@ impl Grounds {
                 .extend(known.map(|(number, _)| (*number).to_owned()));
         }
         self.named.extend(named_days(&text));
+        let words = text.split(|c: char| !c.is_alphanumeric());
+        self.months.extend(words.filter_map(month));
         let day = day(at);
         self.numbers.extend(numbers(&day));
         self.days.extend(day.parse::<Date>());
@@ -122,6 +126,9 @@ impl Grounds {
             let mut days = self.days.iter();
             return days.any(|day| (date - *day).get_days().abs() <= most);
         }
+        if self.is_near(token) {
+            return true;
+        }
         // Nine o'clock is 09:00.
         let token = token.strip_suffix(":00").unwrap_or(token);
         // `and/or` is no path.
@@ -133,6 +140,23 @@ impl Grounds {
             true => self.parts(token).is_some(),
             false => numbers(token).all(|number| self.numbers.contains(&number)),
         }
+    }
+
+    /// Whether it is the year of a month that a source names, or that month as in `2027-02`. In December, February is in
+    /// the next year.
+    fn is_near(&self, token: &str) -> bool {
+        let (year, month) = token.split_once('-').unwrap_or((token, ""));
+        if year.len() != 4 || !matches!(month.len(), 0 | 2) {
+            return false;
+        }
+        let (Ok(year), month) = (year.parse::<i16>(), month.parse::<i8>().ok()) else {
+            return false;
+        };
+        let is_named = match month {
+            Some(month) => self.months.contains(&month),
+            None => token.len() == 4 && !self.months.is_empty(),
+        };
+        is_named && self.days.iter().any(|day| (year - day.year()).abs() <= 1)
     }
 
     /// Whether the sources have it as a whole, and not only as a piece of something longer.
@@ -185,12 +209,6 @@ fn named_days(text: &str) -> Vec<(i8, i8)> {
         .split(|c: char| !c.is_alphanumeric())
         .filter(|word| !word.is_empty())
         .collect();
-    let month = |word: &str| {
-        let is_it = |(short, long): &(&str, [&str; 2])| {
-            word == *short || long.iter().any(|name| word.starts_with(name))
-        };
-        MONTHS.iter().position(is_it)
-    };
     let day = |word: &&str| {
         let end = word.find(|c: char| !c.is_ascii_digit());
         let (number, rest) = word.split_at(end.unwrap_or(word.len()));
@@ -203,10 +221,18 @@ fn named_days(text: &str) -> Vec<(i8, i8)> {
         let Some(month) = month(word) else { continue };
         // As in "14 ve 15 Eylül" and "September 14 and 15".
         let around = &words[at.saturating_sub(3)..words.len().min(at + 4)];
-        let month = i8::try_from(month).expect("there are twelve") + 1;
         found.extend(around.iter().filter_map(day).map(|day| (month, day)));
     }
     found
+}
+
+/// The number of the month that a word names, in any of its forms.
+fn month(word: &str) -> Option<i8> {
+    let is_it = |(short, long): &(&str, [&str; 2])| {
+        word == *short || long.iter().any(|name| word.starts_with(name))
+    };
+    let month = MONTHS.iter().position(is_it)?;
+    i8::try_from(month + 1).ok()
 }
 
 fn digits(text: &str) -> String {
@@ -320,5 +346,21 @@ mod tests {
             assert_eq!(grounds.missing(fine), None, "{text} {fine}");
             assert!(grounds.missing(wrong).is_some(), "{text} {wrong}");
         }
+    }
+
+    #[test]
+    fn knows_that_february_is_in_the_next_year() {
+        let mut grounds = Grounds::new();
+        // 2026-12-01
+        grounds.add("Şubatta izne çıkacağım.", 1_796_104_800_000);
+        for fine in ["2027 şubat ayında izinli", "2027-02 izni", "Şubat 2027'de"] {
+            assert_eq!(grounds.missing(fine), None, "{fine}");
+        }
+        for (wrong, what) in [("2029 şubatında", "2029"), ("2027-03 izni", "2027-03")] {
+            assert_eq!(grounds.missing(wrong).as_deref(), Some(what), "{wrong}");
+        }
+        let mut grounds = Grounds::new();
+        grounds.add("Yakında izne çıkacağım.", 1_796_104_800_000);
+        assert!(grounds.missing("2027 izni").is_some());
     }
 }

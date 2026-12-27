@@ -29,6 +29,7 @@ fn plan() -> Plan {
         speaks: false,
         writes: true,
         writer: Strength::Small,
+        open: None,
         patience: 0,
     }
 }

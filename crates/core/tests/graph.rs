@@ -234,6 +234,7 @@ fn says_what_only_a_model_thinks() {
         speaks: false,
         writes: true,
         writer: Strength::Small,
+        open: None,
         patience: 0,
     };
     let fact = add(

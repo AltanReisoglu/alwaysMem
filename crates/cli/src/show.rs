@@ -95,6 +95,14 @@ pub fn look(look: &Looked) -> String {
     for each in list("dropped") {
         dropped(&each["text"], &each["why"]);
     }
+    for each in list("kept") {
+        let part = |name: &str| each[name].as_str().unwrap_or_default().to_owned();
+        text.push_str(&format!(
+            "\n  not for everybody, since {}: {}",
+            part("why"),
+            part("text")
+        ));
+    }
     text
 }
 

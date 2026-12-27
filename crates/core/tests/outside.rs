@@ -27,6 +27,7 @@ fn plan() -> Plan {
         speaks: false,
         writes: true,
         writer: Strength::Small,
+        open: None,
         patience: 0,
     }
 }
@@ -128,7 +129,7 @@ fn the_second_agent_marks_it_too_until_the_user_says_so() {
         store,
         json!([
             one(text, "decision", read),
-            one("Onaylar Mehmet Yılmaz'da.", "decision", end)
+            one("Onay yetkisi Mehmet Yılmaz'da.", "decision", end)
         ]),
     );
     let notes = all(store);
