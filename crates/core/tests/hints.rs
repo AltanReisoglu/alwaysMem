@@ -133,6 +133,24 @@ fn different_steps_end_in_the_same_error() {
 }
 
 #[test]
+fn errors_that_come_together_are_told_once() {
+    let mut it = Fixture::new();
+    let both = "AssertionError: -1 != 1\nZeroDivisionError: division by zero";
+    let mut heard = Vec::new();
+    for number in 0..5 {
+        heard.push(it.run("a", &format!("./run.sh {number}"), both, false));
+        it.other_steps(4);
+        // Now and then only one of them is there.
+        let one = "ZeroDivisionError: division by zero";
+        heard.push(it.run("a", &format!("./run.sh {number} --short"), one, false));
+        it.other_steps(4);
+    }
+    let times: Vec<_> = heard.iter().filter(|text| !text.is_empty()).collect();
+    assert_eq!(times.len(), 2, "{heard:?}");
+    assert!(times[1].contains("come up 7 times"), "{heard:?}");
+}
+
+#[test]
 fn getting_better_is_fine() {
     let mut it = Fixture::new();
     // The number of errors shrinks, and one of them stays until the end.
@@ -156,6 +174,20 @@ fn getting_better_is_fine() {
             it.run("a", &format!("cargo test part_{number}"), &output, false),
             ""
         );
+    }
+    // These say that something failed and not what, or belong to every run of a part of the tests.
+    for number in 0..5 {
+        let output = format!(
+            "{number} rows\n== [a_long_name.sql] FAIL\nName Stmts Miss Cover Missing\nERROR: Coverage failure: total of 24"
+        );
+        assert_eq!(it.run("a", "lint a_long_name.sql", &output, false), "");
+        assert_eq!(it.edit("a_long_name.sql", &number.to_string()), "");
+    }
+    // The number that it is about moves.
+    for number in 0..5 {
+        let output = format!("expected position: 14\nactual position: {number}");
+        assert_eq!(it.run("a", "python where.py", &output, false), "");
+        assert_eq!(it.edit("where.py", &format!("+{number}")), "");
     }
     // A step that went well can speak of errors.
     for number in 0..5 {

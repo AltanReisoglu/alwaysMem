@@ -3,6 +3,7 @@
 mod hook;
 mod mcp;
 mod once;
+mod replay;
 mod show;
 mod tools;
 
@@ -129,6 +130,11 @@ enum Command {
     Status,
     /// Show the kinds of things and links that the memory knows
     Ontology,
+    /// Show where the memory would have spoken up in a recorded run. It changes no memory
+    Replay {
+        /// Lines of `alwaysmem agent` with the moment in `moment`, or a transcript of Claude Code
+        file: PathBuf,
+    },
     /// Tell the memory about a moment in an agent's life. Takes JSON on standard input, and answers with JSON
     Agent { moment: MomentArgument },
     /// Run one of the tools for agents. Takes its input as JSON, here or on standard input, and answers with JSON
@@ -196,6 +202,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         Command::Agent { moment } => return agent(open, project, moment),
         Command::Tools => {
             println!("{}", serde_json::to_string_pretty(&mcp::describe())?);
+            return Ok(ExitCode::SUCCESS);
+        }
+        Command::Replay { file } => {
+            replay::run(&file, hints()?)?;
             return Ok(ExitCode::SUCCESS);
         }
         Command::Ontology => {
@@ -336,7 +346,11 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             mcp::serve(store, context)?;
             return Ok(status);
         }
-        Command::Hook | Command::Agent { .. } | Command::Tools | Command::Ontology => {
+        Command::Hook
+        | Command::Agent { .. }
+        | Command::Replay { .. }
+        | Command::Tools
+        | Command::Ontology => {
             unreachable!("they were handled above")
         }
     }

@@ -45,17 +45,18 @@ impl Default for Hints {
 pub(crate) struct Told {
     pub text: String,
     hint: Hint,
-    key: String,
+    keys: Vec<String>,
 }
 
 impl Draft {
     /// Notes in the log what the agent is told with this event.
-    pub fn telling(&mut self, told: Told) {
-        self.hint = Some(told.hint);
+    pub fn telling(&mut self, told: Told) -> Hint {
+        self.hint = Some(told.hint.clone());
         if let Some(body) = &mut self.body {
-            // It is made from the texts, so it has to go when they do.
-            body.data["hint_key"] = told.key.into();
+            // They are made from the texts, so they have to go when those do.
+            body.data["hint_keys"] = told.keys.into();
         }
+        told.hint
     }
 }
 
@@ -138,7 +139,7 @@ impl Writer<'_> {
                     .collect(),
                 held,
             },
-            key: finding.key,
+            keys: finding.keys,
         }))
     }
 
@@ -152,8 +153,8 @@ impl Writer<'_> {
         };
         Ok(Some(match finding.rule {
             Rule::SameStep => format!(
-                "This step has now failed {times} times in the same way{error}. Nothing has changed since the first \
-                 time that would make it go differently ({}).",
+                "This step has now failed {times} times in the same way{error}. No other step has changed anything in \
+                 between ({}).",
                 name(steps)
             ),
             Rule::SameResult if finding.lap == 1 => format!(

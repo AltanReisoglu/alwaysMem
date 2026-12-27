@@ -9,7 +9,7 @@ use crate::compile::{MOST_NOTES, show};
 use crate::error::{Error, Result};
 use crate::event::{Author, Context, Draft, Kind, Ref};
 use crate::obligations::{self, Begin};
-use crate::reflex::{self, Act, Outcome};
+use crate::reflex::{self, Act, Hint, Outcome};
 use crate::store::Store;
 use crate::trace::{self, Step};
 
@@ -63,6 +63,9 @@ pub struct Answer {
     /// Why not.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Why there is something in `context` that nobody asked for. It is also here if it was kept back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hint: Option<Hint>,
     /// The number under which the moment was recorded.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event: Option<Ref>,
@@ -93,6 +96,7 @@ impl Store {
             context: String::new(),
             allow: true,
             reason: None,
+            hint: None,
             event: None,
         };
         let id = match moment {
@@ -109,7 +113,7 @@ impl Store {
                 draft.shown = packet.shown;
                 draft.held = packet.held;
                 if let Some(told) = told {
-                    draft.telling(told);
+                    answer.hint = Some(draft.telling(told));
                 }
                 answer.context = packet.text;
                 let mut writer = self.write()?;
@@ -187,7 +191,7 @@ impl Store {
                     let found = reflex::before_step(writer.db(), run, project, &act)?;
                     if let Some(told) = writer.tell(run, &context, found)? {
                         answer.context = told.text.clone();
-                        draft.telling(told);
+                        answer.hint = Some(draft.telling(told));
                     }
                     writer.append(draft)?.id
                 }
@@ -219,7 +223,7 @@ impl Store {
                     let found = reflex::after_step(writer.db(), run, &act, &outcome)?;
                     if let Some(told) = writer.tell(run, &context, found)? {
                         answer.context = told.text.clone();
-                        draft.telling(told);
+                        answer.hint = Some(draft.telling(told));
                     }
                 }
                 writer.append(draft)?.id

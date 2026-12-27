@@ -94,28 +94,21 @@ fn try_answer(
             if tool.contains("alwaysmem__") {
                 return Ok(None); // The memory doesn't need to remember itself.
             }
-            if name != "PreToolUse" {
+            let is_over = name != "PreToolUse";
+            input = Input {
+                project: input.project,
+                session: input.session,
+                agent: input.agent,
+                call: event.tool_use_id,
+                ..tool_step(&tool, &event.tool_input, is_over)
+            };
+            if is_over {
                 input.ok = Some(name == "PostToolUse");
                 input.output = match event.error {
                     Some(error) => Value::from(error),
                     None => event.tool_response,
                 };
-                let path = ["file_path", "notebook_path"]
-                    .iter()
-                    .find_map(|field| event.tool_input[field].as_str())
-                    .map(str::to_owned);
-                match tool.as_str() {
-                    "Read" => input.reads.extend(path),
-                    "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => input.writes.extend(path),
-                    _ => {}
-                }
             }
-            // What a subagent did in the end can be anything.
-            let is_over = name != "PreToolUse" && matches!(tool.as_str(), "Agent" | "Task");
-            input.harmless = HARMLESS.contains(&tool.as_str()) && !is_over;
-            input.tool = Some(tool);
-            input.input = event.tool_input;
-            input.call = event.tool_use_id;
             if name == "PreToolUse" {
                 Moment::Before
             } else {
@@ -147,4 +140,27 @@ fn try_answer(
     }
     let is_empty = output.as_object().is_none_or(|fields| fields.is_empty());
     Ok((!is_empty).then_some(output))
+}
+
+/// What a tool of Claude Code does, before it runs or once it is over.
+pub fn tool_step(tool: &str, input: &Value, is_over: bool) -> Input {
+    let mut step = Input {
+        // What a subagent did in the end can be anything.
+        harmless: HARMLESS.contains(&tool) && !(is_over && matches!(tool, "Agent" | "Task")),
+        tool: Some(tool.to_owned()),
+        input: input.clone(),
+        ..Input::default()
+    };
+    if is_over {
+        let path = ["file_path", "notebook_path"]
+            .iter()
+            .find_map(|field| input[field].as_str())
+            .map(str::to_owned);
+        match tool {
+            "Read" => step.reads.extend(path),
+            "Write" | "Edit" | "MultiEdit" | "NotebookEdit" => step.writes.extend(path),
+            _ => {}
+        }
+    }
+    step
 }

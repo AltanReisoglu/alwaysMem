@@ -648,6 +648,51 @@ fn tells_claude_code_that_it_is_stuck() {
 }
 
 #[test]
+fn replays_a_recorded_run() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let mut lines = Vec::new();
+    for number in 0..2 {
+        let id = format!("t{number}");
+        lines.push(
+            json!({"type": "assistant", "sessionId": "s", "cwd": "/p", "message": {"content": [
+            {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": "./deploy.sh"}}]}}),
+        );
+        lines.push(json!({"type": "user", "sessionId": "s", "cwd": "/p", "message": {"content": [
+            {"type": "tool_result", "tool_use_id": id, "is_error": true, "content": "fatal: no such host"}]}}));
+    }
+    let transcript = project.path().join("transcript.jsonl");
+    let text: String = lines.iter().map(|line| format!("{line}\n")).collect();
+    std::fs::write(&transcript, format!("{text}no json\n")).unwrap();
+    let shown = run(
+        data.path(),
+        project.path(),
+        &["replay", transcript.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(
+        shown.contains("s step 2: same_step (2 times)")
+            && shown.contains("fatal: no such host")
+            && shown.contains("1 runs with 2 steps, 1 lines skipped"),
+        "{shown}"
+    );
+
+    let step = json!({"moment": "after", "session": "x", "tool": "ls", "input": {}, "output": "a", "ok": true});
+    std::fs::write(&transcript, format!("{step}\n{step}\n{step}\n")).unwrap();
+    let shown = run(
+        data.path(),
+        project.path(),
+        &["replay", transcript.to_str().unwrap()],
+    )
+    .unwrap();
+    assert!(shown.contains("x step 3: same_result (3 times)"), "{shown}");
+    assert_eq!(
+        std::fs::read_dir(data.path()).unwrap().count(),
+        0,
+        "it has a memory of its own"
+    );
+}
+
+#[test]
 fn the_example_in_python_works() {
     let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../examples/python");
     let test = Command::new("python3")

@@ -28,6 +28,8 @@ const LONGEST_LAP: usize = 4;
 const LEAST_NEW: usize = 64;
 /// An error line shorter than this says too little to tell errors apart.
 const LEAST_ERROR: usize = 15;
+/// A longer one is a text about errors.
+const MOST_ERROR: usize = 500;
 const MOST_ERRORS: usize = 20;
 
 /// Why the agent is told something that it didn't ask for.
@@ -63,6 +65,10 @@ impl Rule {
             Rule::NeverWorked => "never_worked",
             Rule::NoProgress => "no_progress",
         }
+    }
+
+    fn key(self, about: impl std::fmt::Display) -> String {
+        format!("{}:{about}", self.name())
     }
 
     /// How often it has to happen before there is anything to say.
@@ -107,8 +113,8 @@ pub struct Hint {
 #[derive(Debug, PartialEq)]
 pub(crate) struct Finding {
     pub rule: Rule,
-    /// What it is about, so that the same isn't said twice. It is made from texts, so it stays with them.
-    pub key: String,
+    /// What it is about, so that the same isn't said twice. They are made from texts, so they stay with them.
+    pub keys: Vec<String>,
     pub times: usize,
     /// The steps that it goes by, oldest first.
     pub steps: Vec<u64>,
@@ -124,7 +130,7 @@ impl Finding {
     fn new(rule: Rule, about: impl std::fmt::Display, times: usize, steps: Vec<u64>) -> Finding {
         Finding {
             rule,
-            key: format!("{}:{about}", rule.name()),
+            keys: vec![rule.key(about)],
             times,
             steps,
             detail: String::new(),
@@ -155,7 +161,8 @@ impl Act {
             // These say something about the step and don't change it.
             fields.retain(|name, _| !["description", "timeout"].contains(&name.as_str()));
         }
-        let command = command::text(&input);
+        // Some tools have a `command` that is no shell command, such as `view`.
+        let command = command::text(&input).filter(|_| step["harmless"] != true);
         let mut act = Act {
             step: number(&format!("{tool}\n{}", squeezed(&input))),
             waits: ["poll", "wait", "sleep"]
@@ -217,6 +224,15 @@ fn number(text: &str) -> i64 {
     fnv(text).cast_signed()
 }
 
+#[derive(Clone, Debug)]
+struct ErrorLine {
+    hash: i64,
+    /// Empty if no line stands out, and the whole output is meant.
+    text: String,
+    /// It names an error, and doesn't just sound like one.
+    is_clear: bool,
+}
+
 /// What came of a step.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Outcome {
@@ -225,8 +241,8 @@ pub(crate) struct Outcome {
     result: Option<i64>,
     /// How many characters it has.
     size: usize,
-    /// The lines that tell what went wrong, the clearest first. Only of a step that failed.
-    errors: Vec<(i64, String)>,
+    /// The lines that tell what went wrong. Only of a step that failed.
+    errors: Vec<ErrorLine>,
     /// A program of the step that isn't there.
     missing: Option<String>,
 }
@@ -247,11 +263,24 @@ impl Outcome {
         } else {
             text.clone()
         };
+        let result = number(&same);
+        let mut errors = if failed { errors(&text) } else { Vec::new() };
+        if failed && errors.is_empty() && text.trim().len() >= LEAST_ERROR {
+            // Of the whole output it says little that another step gave the same.
+            let whole = PASSING
+                .replace_all(&command::squeeze(&text), "#")
+                .into_owned();
+            errors.push(ErrorLine {
+                hash: number(&format!("{}\n{whole}", act.step)),
+                text: String::new(),
+                is_clear: true,
+            });
+        }
         Outcome {
             ok,
-            result: (ok.is_some() || !step["output"].is_null()).then(|| number(&same)),
+            result: (ok.is_some() || !step["output"].is_null()).then_some(result),
             size: text.trim().chars().count(),
-            errors: if failed { errors(&text) } else { Vec::new() },
+            errors,
             missing: missing(&text, &act.programs),
         }
     }
@@ -271,15 +300,23 @@ static CLEAR: LazyLock<Regex> = LazyLock::new(|| {
     )
 });
 
+static FILES: LazyLock<Regex> = LazyLock::new(|| pattern(r"\S*[/\\]\S*|\S+::\S*"));
+
+/// But the name of a test does.
+static FILE_NAMES: LazyLock<Regex> =
+    LazyLock::new(|| pattern(r"(?:^|[\s\[(])[\w./-]+\.[a-z]{1,5}(?:[\s\]):,]|$)"));
+
 static UNCLEAR: LazyLock<Regex> = LazyLock::new(|| {
     pattern(
-        r"(?i)error|exception|fail|panic|not found|no such|denied|refused|cannot|can't|could not|unable|invalid|undefined|unexpected|missing|time[ds]? ?out|fatal",
+        r"(?i)error|exception|fail|panic|not found|no such|denied|refused|cannot|can't|could not|unable|invalid|undefined|missing:? \S|time[ds]? ?out|fatal",
     )
 });
 
-/// Says that something went well, or only warns.
+/// Says that something went well, only warns, or complains in every run of a part of the tests.
 static NO_ERROR: LazyLock<Regex> = LazyLock::new(|| {
-    pattern(r"(?i)\bwarning\b|(?:\bok|\bpassed|\bskipped|✓)\s*(?:\[.*\])?$|^\s*(?:✓|√)")
+    pattern(
+        r"(?i)^(?:metadata|plugins|platform|rootdir): |warning\b|deprecated|\bcoverage\b|\b(?:0|no) (?:errors?|failures?|failed)\b|(?:errors?|failures?|failed)\b\D*(?:\d+: )?0$|(?:\bok|\bpassed|\bskipped|✓)\s*(?:\[.*\])?$|^\s*(?:✓|√|✅)",
+    )
 });
 
 /// Words of lines that end every failed run, whatever went wrong.
@@ -347,31 +384,39 @@ fn pattern(text: &str) -> Regex {
     Regex::new(text).expect("the patterns are tested")
 }
 
-fn errors(text: &str) -> Vec<(i64, String)> {
+fn errors(text: &str) -> Vec<ErrorLine> {
     let (mut clear, mut unclear) = (Vec::new(), Vec::new());
     let mut known = HashSet::new();
     for line in text.lines() {
         let line = command::squeeze(line);
-        if line.len() < LEAST_ERROR
-            || line.len() > 2_000
-            || !UNCLEAR.is_match(&line) && !CLEAR.is_match(&line)
+        let is_clear = CLEAR.is_match(&line);
+        // The name of a file says nothing about how it went.
+        let without_files = FILES.replace_all(&line, "");
+        if !(LEAST_ERROR..=MOST_ERROR).contains(&line.len())
+            || !is_clear && !UNCLEAR.is_match(&without_files)
+            || NO_ERROR.is_match(&line)
         {
             continue;
         }
-        let says_something = line
+        let telling = FILE_NAMES
+            .replace_all(&line, "")
             .split(|c: char| !c.is_alphabetic())
-            .any(|word| !word.is_empty() && !SAYS_NOTHING.contains(&word.to_lowercase().as_str()));
-        if !says_something || NO_ERROR.is_match(&line) || line.starts_with("make: ***") {
+            .filter(|word| {
+                !word.is_empty() && !SAYS_NOTHING.contains(&word.to_lowercase().as_str())
+            })
+            .count();
+        // A line such as `== a.sql FAIL ==` says that something failed, and not what.
+        if telling < if is_clear { 1 } else { 3 } || line.starts_with("make: ***") {
             continue;
         }
         let hash = number(&PASSING.replace_all(&line, "#"));
         if known.insert(hash) {
-            let lines = if CLEAR.is_match(&line) {
-                &mut clear
-            } else {
-                &mut unclear
-            };
-            lines.push((hash, line));
+            let lines = if is_clear { &mut clear } else { &mut unclear };
+            lines.push(ErrorLine {
+                hash,
+                text: line,
+                is_clear,
+            });
         }
     }
     if clear.is_empty() { unclear } else { clear }
@@ -488,7 +533,7 @@ fn same_step(past: &[Past], act: &Act, outcome: &Outcome) -> Option<Finding> {
     found.detail = outcome
         .errors
         .first()
-        .map(|(_, line)| line.clone())
+        .map(|line| line.text.clone())
         .unwrap_or_default();
     Some(found)
 }
@@ -528,37 +573,59 @@ fn same_result(past: &[Past], act: &Act, outcome: &Outcome) -> Option<Finding> {
 }
 
 fn same_error(past: &[Past], act: &Act, outcome: &Outcome) -> Option<Finding> {
-    let now: HashSet<i64> = outcome.errors.iter().map(|(hash, _)| *hash).collect();
+    let now: HashSet<i64> = outcome.errors.iter().map(|error| error.hash).collect();
     // If any error of an earlier time is gone, something moves.
     let as_bad: Vec<&Past> = past
         .iter()
         .filter(|before| before.errors.iter().all(|hash| now.contains(hash)))
         .collect();
-    let (hash, line, before) = outcome
+    let (error, mut steps) = outcome
         .errors
         .iter()
         .take(MOST_ERRORS)
-        .map(|(hash, line)| {
-            let with = as_bad.iter().filter(|before| before.errors.contains(hash));
-            (*hash, line, with.collect::<Vec<_>>())
+        .map(|error| {
+            let with = as_bad
+                .iter()
+                .filter(|before| before.errors.contains(&error.hash));
+            (error, with.map(|before| before.event).collect::<Vec<_>>())
         })
         // Of those that came up as often, the first one.
         .rev()
-        .max_by_key(|(_, _, before)| before.len())?;
-    let mut steps: Vec<u64> = before.iter().map(|before| before.event).collect();
+        .max_by_key(|(_, steps)| steps.len())?;
     steps.reverse();
-    let mut found = Finding::new(Rule::SameError, hash, steps.len() + 1, steps);
-    let first = *found.steps.first()?;
-    found.detail = line.clone();
-    found.tried = past
+    let first = *steps.first()?;
+    let mut others: Vec<&Past> = past
         .iter()
         .filter(|before| {
             before.event > first && before.kind == What::Step && before.step != act.step
         })
+        .collect();
+    others.reverse();
+    if !error.is_clear {
+        // Somebody who only looks at it from several sides isn't stuck.
+        let ends = steps[1..].iter().copied().chain([u64::MAX]);
+        let fixes = steps.iter().zip(ends).filter(|(start, end)| {
+            let mut between = others.iter();
+            between.any(|step| step.changed && (**start..*end).contains(&step.event))
+        });
+        if fixes.count() < 2 {
+            return None;
+        }
+    }
+    let mut found = Finding::new(Rule::SameError, error.hash, steps.len() + 1, steps);
+    // Errors that come up together are one story, whichever of them is named.
+    found.keys = outcome
+        .errors
+        .iter()
+        .take(MOST_ERRORS)
+        .map(|error| Rule::SameError.key(error.hash))
+        .collect();
+    found.detail = error.text.clone();
+    found.tried = others
+        .iter()
         .filter(|before| before.changed || found.steps.contains(&before.event))
         .map(|before| before.event)
         .collect();
-    found.tried.reverse();
     Some(found)
 }
 
@@ -685,15 +752,15 @@ pub(crate) fn choose(db: &Connection, run: i64, found: Vec<Finding>) -> Result<O
             return Ok(None);
         }
     }
-    Ok(found
-        .into_iter()
-        .find(|finding| match told.get(&finding.key) {
+    let is_new = |finding: &Finding| {
+        let mut known = finding.keys.iter().filter_map(|key| told.get(key));
+        known.all(|(event, times)| {
             // What was said before all of these steps was about another time.
-            Some((event, times)) if finding.steps.first().is_none_or(|first| event >= first) => {
-                finding.times >= 2 * times && finding.rule != Rule::NeverWorked
-            }
-            _ => true,
-        }))
+            finding.steps.first().is_some_and(|first| event < first)
+                || finding.times >= 2 * times && finding.rule != Rule::NeverWorked
+        })
+    };
+    Ok(found.into_iter().find(is_new))
 }
 
 /// Takes in one event. `started` is what the step said about itself when it began.
@@ -706,9 +773,11 @@ pub(crate) fn apply(
     let run = body.context.run_number();
     let project = body.context.project.as_deref();
     let data = &body.data;
-    if let (Some(hint), Some(key)) = (&event.hint, data["hint_key"].as_str()) {
-        db.prepare_cached("INSERT OR REPLACE INTO hinted VALUES (?1, ?2, ?3, ?4)")?
-            .execute(params![run, key, event.id, hint.times])?;
+    if let Some(hint) = &event.hint {
+        for key in data["hint_keys"].as_array().into_iter().flatten() {
+            db.prepare_cached("INSERT OR REPLACE INTO hinted VALUES (?1, ?2, ?3, ?4)")?
+                .execute(params![run, key.as_str(), event.id, hint.times])?;
+        }
     }
     let insert = "INSERT INTO timeline VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)";
     let plain = |kind: What, step: i64| -> Result<()> {
@@ -757,7 +826,7 @@ pub(crate) fn apply(
                 .errors
                 .iter()
                 .take(MOST_ERRORS)
-                .map(|(hash, _)| hash.to_string())
+                .map(|error| error.hash.to_string())
                 .collect();
             db.prepare_cached(insert)?.execute(params![
                 event.id,
