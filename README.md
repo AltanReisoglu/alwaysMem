@@ -1,312 +1,212 @@
-# alwaysMem
+<p align="center">
+  <img src="docs/images/banner.png" width="100%" alt="Tek bir ipten örülmüş alwaysMem yazısı. İpten, üzerinde düğümler olan renkli ipler sarkıyor.">
+</p>
 
-Sürekli açık kalan yapay zekâ ajanları için kalıcı bellek. **Her ajana takılır:** Claude Code'a da, kendi yazdığınız 50 satırlık ajana da.
+<h1 align="center">alwaysMem</h1>
 
-Ajan çökse, yeniden başlasa veya bağlamı özetlense bile nerede kaldığını, kime ne söz verdiğini ve hangi işi zaten yaptığını bilir. Adımlarını da izler: aynı hatada dönüp duruyorsa veya bir kuralınızı çiğnemek üzereyse söyler. Rust ile yazıldı, bilgisayarınızda çalışır. İnternete bağlanmaz ve model çağırmaz, tek istisna sizin açtığınız [bellek ajanıdır](#bellek-ajanı).
+<p align="center">
+  <b>Hiç kapanmayan yapay zekâ ajanları için kalıcı bellek.</b><br>
+  Ajanınız çökse de nerede kaldığını, kime ne söz verdiğini ve hangi işi zaten yaptığını bilir.
+</p>
 
-Geliştirme aşamasındadır, yalnızca Linux'ta denendi.
+<p align="center">
+  <a href="https://rustup.rs"><img alt="Rust 1.89 veya üstü" src="docs/images/rust.svg"></a>
+  <img alt="Linux'ta denendi" src="docs/images/platform.svg">
+  <a href="#durum"><img alt="Geliştirme aşamasında" src="docs/images/durum.svg"></a>
+</p>
 
-## Kurulum
+<p align="center">
+  <a href="#hızlı-başlangıç">Hızlı başlangıç</a> ·
+  <a href="#neler-yapar">Neler yapar</a> ·
+  <a href="#nasıl-çalışır">Nasıl çalışır</a> ·
+  <a href="#ne-kadar-yarıyor">Ölçümler</a> ·
+  <a href="#belgeler">Belgeler</a>
+</p>
 
-[Rust](https://rustup.rs) 1.89 veya üstü ve bir C derleyicisi gerekir.
+---
 
-```sh
-cargo install --locked --path crates/cli
+**Her ajana takılır:** Claude Code'a, Hermes'e, MCP bilen ajanlara ve kendi yazdığınız 50 satırlık ajana. Bir JSON girer, bir JSON çıkar.
+
+Rust ile yazılmış tek bir programdır ve bilgisayarınızda çalışır. Hesap istemez. Siz [bellek ajanını](docs/bellek-ajani.md) açmadıkça internete bağlanmaz ve model çağırmaz.
+
+## Ajan işin ortasında çökerse
+
+Ajan aylık raporu gönderirken öldü. Yeniden açıldığında eline geçen metin, kısaltılmış haliyle:
+
+```text
+## What you owe
+- UNKNOWN: ./rapor-gonder.sh. It began and has no known result (2026-12-27 21:33,
+  key `rapor/2026-12`). Find out whether it happened, and then finish the key as done
+  or not_done. Don't just repeat it.
+- y-1 promise: ödeme sayfası bitince Ayşe'ye haber ver (for Ayşe), due 2026-12-28T06:00:00Z
+
+## Where the work stands
+g-1 Goal: Ödeme sayfasını yenile
+Next: iade testini düzelt
+Tried and failed: testi 5432 portunda çalıştırmak, because o portta veritabanı yok
 ```
 
-## Kendi ajanınıza takın
+Raporu yine de körlemesine göndermeye kalkarsa durdurulur, gönderilmiş rapor da ikinci kez gitmez:
 
-Her ajanın hayatında aynı beş an vardır. O anlarda `alwaysmem agent <an>` çağırırsınız: bir JSON girer, bir JSON çıkar. Kütüphane, sunucu veya hesap gerekmez.
+```console
+$ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
+alwaysmem: "rapor/2026-12" began at 2026-12-27 21:33 and nobody knows what came of it. …
 
-| An | Ne zaman | Ne gönderirsiniz | Ne alırsınız |
-|---|---|---|---|
-| `wake` | Ajan açılınca veya bağlamı kesilince | hiçbir şey | `context`: kaldığı yer, yükümlülükler, notlar |
-| `message` | Kullanıcı yazınca | `text` | `context`: ilgili notlar |
-| `before` | Araç çalışmadan önce | `tool`, `input`, varsa `key` | `allow`: çalışsın mı, `reason`: neden olmasın, bazen `context`: uyarı |
-| `after` | Araç bitince | `tool`, `input`, `output`, `ok` | Kaydın numarası, bazen `context`: uyarı |
-| `end` | Ajan cevabını verince | `text` | Kaydın numarası |
+$ alwaysmem job rapor/2026-12 not-done      # baktık, gitmemiş
+"rapor/2026-12" is not_done
+
+$ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
+Rapor gönderildi
+
+$ alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
+alwaysmem: "rapor/2026-12" was done already, at 2026-12-27 21:33
+```
+
+## Neler yapar
+
+**Ajan hep açık kalabilsin diye**
+- [Aynı işi iki kez yaptırmaz](docs/isler-ve-kurallar.md#bir-iş-iki-kez-yapılmasın): e-posta, ödeme veya PR gibi işler başlamadan önce diske yazılır.
+- [Sözleri ve takvimli işleri tutar](docs/isler-ve-kurallar.md#vakti-gelen-işler): vakti gelen bir şey var mı, model çalıştırmadan söyler.
+- [Kişileri ayrı tutar](docs/kisiler.md): bir kişinin söylediğini başkasına anlatmaz.
+
+**Uzun işte yolunu kaybetmesin diye**
+- **Görev durumu:** hedef, sıradaki adım ve işe yaramayan yollar, bağlam özetlense de kalır.
+- [Takılınca uyarır](docs/isler-ve-kurallar.md#takılınca): aynı hatada dönüp duran ajana bunu söyler.
+- [Kurallarınızı tam zamanında hatırlatır](docs/isler-ve-kurallar.md#kurallarınız): "önce testleri çalıştır" kuralını `git push` anında söyler.
+- [Neden böyle yapıldığını bilir](docs/notlar.md#neden-böyle): her karar gerekçesine ve kaynağına bağlıdır.
+
+**İzini takip eden ikinci bir ajanla**
+- [Bellek ajanı](docs/bellek-ajani.md) asıl ajanın adımlarını okur, onun yazmayı unuttuğunu not eder ve unutmak üzere olduğunu hatırlatır. Kapalı gelir, günlük harcama sınırını siz koyarsınız.
+- [Dışarıdan geleni işaretler](docs/notlar.md#dışarıdan-gelen-bilgi): yalnızca bir web sayfasının veya e-postanın söylediği şey, kural yerine geçemez.
+
+**Sırada: kendini geliştirme (RSI)**
+- Ajan hatalarından ders çıkaracak, ama bir ders ancak işe yaradığı sınanınca kullanılacak. Tasarımı [mimaride](mimari.md#rsi-kendini-geliştirme), kodu henüz yok.
+
+## Hızlı başlangıç
+
+**1. Kurun.** [Rust](https://rustup.rs) 1.89 veya üstü ve bir C derleyicisi gerekir.
 
 ```sh
+cargo install --locked --git https://github.com/AltanReisoglu/alwaysMem alwaysmem
+```
+
+**2. Deneyin.**
+
+```console
+$ alwaysmem add "Test veritabanı 5433 portunda"
+saved as n-1
+
 $ echo '{"text": "veritabanının portu neydi?"}' | alwaysmem agent message
-{"allow":true,"context":"Notes from memory … [n-1] 2026-12-27 Test veritabanı 5433 portunda","event":"k-7"}
+{"allow":true,"context":"Notes from memory … [n-1] 2026-12-27 Test veritabanı 5433 portunda", …}
 ```
 
-- Yalnızca `wake` ve `after` çağıran ajan da çalışır. Eklediğiniz her an yeni bir yetenek açar.
-- `context` boş değilse modele verin. `allow` false ise aracı çalıştırmayın, `reason` metnini modele verin.
-- Bellek bozulursa cevapta `error` gelir ve ajan devam eder. Tek istisna `key` taşıyan iştir: daha önce yapılıp yapılmadığı bilinemediği için durdurulur.
-- Dosya okuma veya düzenleme gibi araçlarda `before` için `"harmless": true` gönderin. Yoksa adı geçen bir iş, yapılıyor sanılabilir.
-- Aracın başarılı olup olmadığını (`ok`) biliyorsanız gönderin. Tekrar eden hatalar yalnızca böyle anlaşılır.
-- `project`, `session` ve `agent` alanları isteğe bağlıdır. Aynı anda birden çok oturum veya ajan çalışıyorsa verin.
-- Ajan birden çok kişiyle konuşuyorsa `person` alanını verin ([aşağıda](#birden-çok-kişiyle-konuşan-ajan)).
-- Okunan ve yazılan dosyaları `reads` ve `writes` listeleriyle gönderirseniz, dosyası değişen notlar işaretlenir.
-- Aracın çıktısını başkası yazdıysa (web sayfası, e-posta) `"outside": true`, kendi verinizse `false` gönderin ([neden](#dışarıdan-gelen-bilgi)). Göndermezseniz aracın adına bakılır, tanınmayan araç dışarıdan sayılır.
+**3. Ajanınıza takın.**
 
-Modelin belleği kendisinin de kullanması için `alwaysmem tools` komutu araçları model API'lerinin istediği biçimde listeler, `alwaysmem tool <ad> '<json>'` da çalıştırır.
-
-**Python için hazır dosya:** [alwaysmem.py](examples/python/alwaysmem.py) dosyasını ajanınızın yanına kopyalayın. [agent.py](examples/python/agent.py) ise OpenAI sohbet API'sini konuşan her sunucuyla çalışan, terminal kullanan eksiksiz bir ajandır.
-
-**Program çalıştıramayan ajanlar için HTTP:** kapsayıcıdaki veya başka bir dildeki ajan aynı JSON'u HTTP ile gönderir.
-
-```sh
-alwaysmem http    # http://127.0.0.1:7077
-curl -H "Authorization: Bearer $(cat ~/.local/share/alwaysmem/http.key)" \
-     -d '{"project": "/proje", "text": "port neydi?"}' http://127.0.0.1:7077/agent/message
-```
-
-- Beş an `POST /agent/<an>`, araçlar `POST /tool/<ad>?project=…&person=…`, araç listesi `GET /tools` adresindedir.
-- Anahtar ilk açılışta üretilir ve `http.key` dosyasında durur. Anahtarı bilen, bellekteki her şeyi okuyup değiştirebilir.
-- Yalnızca bu bilgisayardan açılır. Kapsayıcı için adresi `--address` ile siz verirsiniz. Bağlantı şifreli değildir.
-- Bir istek en çok 4 MiB olabilir. `key` taşıyan bir iş için 200 dışındaki her cevap "yapma" demektir.
-
-### Claude Code
-
-```sh
-claude mcp add --scope user alwaysmem -- ~/.cargo/bin/alwaysmem serve
-```
-
-Bu, Claude'a bellek araçlarını verir. Kaldığı yeri kendiliğinden bilmesi ve adımlarının kaydedilmesi için `~/.claude/settings.json` dosyasına hook'ları da ekleyin:
-
-```json
-{
-  "hooks": {
-    "SessionStart": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 10 }] }],
-    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
-    "PreToolUse": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 10 }] }],
-    "PostToolUse": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
-    "PostToolUseFailure": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
-    "SubagentStart": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
-    "PreCompact": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "~/.cargo/bin/alwaysmem hook", "timeout": 5 }] }]
-  }
-}
-```
-
-### Hermes
-
-Eklenti 0.20.2 sürümüne göre yazıldı, yalnızca Python'un kendisini kullanır. Klasörü Hermes'in eklenti klasörüne kopyalayın:
-
-```sh
-mkdir -p ~/.hermes/plugins && cp -r connectors/hermes/alwaysmem ~/.hermes/plugins/
-```
-
-Sonra `~/.hermes/config.yaml` içinde açın:
-
-```yaml
-plugins:
-  enabled: [alwaysmem]
-  entries:
-    alwaysmem:
-      settings:
-        program: /home/ali/.cargo/bin/alwaysmem   # PATH'te ise gerekmez
-```
-
-- Bellek araçlarını da eklenti verir. Hermes bunları kendi araç aramasının arkasında, adlarıyla gösterir. MCP sunucusunu ayrıca eklemeyin: o, kiminle konuşulduğunu bilmez.
-- Telegram veya Discord'da her kişi ayrı tutulur (`telegram:123`). Grupta ise "kişi" grubun kendisidir, çünkü orada cevabı herkes okur. Aynı kişinin iki hesabını `settings` altında birleştirebilirsiniz: `people: {"discord:456": "telegram:123"}`. Karşısına `""` yazılan kişinin söyledikleri herkes içindir.
-- Hermes'in kendi tekrar uyarısı olduğu için alwaysMem'in ona benzeyen üç uyarısı (`same_step`, `same_result`, `no_progress`) burada kapalı gelir. `ALWAYSMEM_SKIP_HINTS` ile değiştirilir.
-- Program çalışmazsa Hermes belleksiz devam eder ve günlüğüne yazar.
-
-### MCP bilen diğer ajanlar
-
-`alwaysmem serve` komutunu stdio sunucusu olarak ekleyin. Kod yazmanız gerekmez, ama ajan adımlarını göndermediği için ham kayıt tutulmaz: notlar, görevler ve yükümlülükler çalışır.
-
-## Bir iş iki kez yapılmasın
-
-E-posta göndermek veya PR açmak gibi işlere bir anahtar verin. Anahtar, iş başlamadan önce diske yazılır:
-
-```sh
-alwaysmem once rapor/2026-12 -- ./rapor-gonder.sh
-```
-
-- İş bittiyse komut bir daha çalışmaz.
-- Ajan iş ortasında öldüyse sonuç **belirsiz** olur. alwaysMem tahmin etmez, önce gerçekten olup olmadığına bakılmasını ister. Sonra `alwaysmem job rapor/2026-12 done` veya `not-done` denir.
-- Ajan yükümlülüğü yazarken işin komutunu da verebilir (`matches`, örneğin `gh pr create`). O zaman iş, anahtarı söylenmese de tanınır. `cat` ve `grep` gibi yalnızca bakan komutlar sayılmaz.
-- Komut benziyor ama iş o olmayabilirse (vakti gelmemiş, başka bir adımla yapılmış ya da sonucu belirsiz), adım bir kez durdurulup sorulur. İkincisinde geçer ve işi yapılmış saymaz. Böylece ajan `./rapor.sh --durum` ile işin olup olmadığına bakabilir. Yapılmış bir işin aynısı ise geçmez.
-- Koruma, anahtarı bildirilmiş işler içindir. Ajanın haber vermeden yaptığı işi durduramaz.
-
-## Takılınca veya kural çiğnenmek üzereyken
-
-alwaysMem adımları izler ve gerekince tek bir hatırlatma ekler. Bunun için model çağırmaz, sayaçlar diskte durduğu için yeniden başlatma ve bağlam özeti onları silmez.
-
-| Kural | Ne zaman konuşur |
+| Ajanınız | Nasıl |
 |---|---|
-| `same_step` | Aynı adım, arada hiçbir dosya değişmeden, ikinci kez aynı hatayı verdi |
-| `same_error` | Farklı adımlar üçüncü kez aynı hatayla bitti |
-| `same_result` | Aynı adım üçüncü kez aynı sonucu verdi veya birkaç adımlık bir döngü üç tur attı |
-| `never_worked` | Komut önceki oturumlarda hep başarısız oldu |
-| `no_progress` | Üç bağlam özeti arasında yeni metin de yeni yazma da yok |
+| Claude Code | `claude mcp add --scope user alwaysmem -- ~/.cargo/bin/alwaysmem serve` ve [hook'lar](docs/baglama.md#claude-code) |
+| Python ile yazdığınız | [alwaysmem.py](examples/python/alwaysmem.py) dosyasını yanına kopyalayın |
+| Başka bir dilde veya kapsayıcıda | [HTTP](docs/baglama.md#http) ya da `alwaysmem agent` |
+| Hermes | [Hazır eklenti](docs/baglama.md#hermes) |
+| MCP bilen başka bir ajan | `alwaysmem serve` komutunu [stdio sunucusu](docs/baglama.md#mcp-bilen-diğer-ajanlar) olarak ekleyin |
 
+Python'da hepsi bu kadar:
+
+```python
+from alwaysmem import Memory
+
+memory = Memory(project="my-bot")
+context = memory.wake()                       # sistem istemine ekleyin
+context = memory.message("Raporu gönder")     # kullanıcının mesajına ekleyin
+
+step = memory.before("send_mail", {"to": "ali"}, key="rapor/2026-12")
+if step.allow:                                # rapor daha önce gittiyse False
+    send_mail("ali")                          # sizin aracınız
+    memory.after("send_mail", {"to": "ali"}, output="sent", ok=True, key="rapor/2026-12")
+
+memory.end("Gönderdim")
 ```
-[alwaysmem] The same error has now come up 3 times: ValueError: no such port 5433. It was first seen in k-3. …
+
+Terminal kullanan eksiksiz bir örnek: [agent.py](examples/python/agent.py).
+
+## Nasıl çalışır
+
+Her ajanın hayatında aynı beş an vardır: `wake`, `message`, `before`, `after` ve `end`. Ajan bu anları haber verir, alwaysMem de gerekiyorsa kısa bir metin döndürür.
+
+```mermaid
+flowchart LR
+    ajan["Ajanınız"] -->|"beş an"| kayit[("Olay kaydı<br/>yalnızca eklenir")]
+    kayit --> bellek["Notlar, görevler,<br/>sözler, bağlar"]
+    kayit --> refleks["Uyarılar<br/>sayar, karşılaştırır"]
+    kayit -.->|"siz açarsanız"| izleyen["Bellek ajanı<br/>izi bir modelle okur"]
+    izleyen -.->|"not yazar"| bellek
+    bellek --> secici["Şu an ne<br/>söylenmeli?"]
+    refleks --> secici
+    izleyen -.-> secici
+    secici -->|"kısa bir metin"| ajan
 ```
 
-Bunlar yalnızca bilgidir, hiçbir adımı durdurmaz. En çok 10 adımda bir gelir ve aynı uyarı ancak sayı ikiye katlanınca tekrarlanır.
+- **Asıl olan kayıttır.** Arama ve bağlar ondan üretilir. Görünüm bozulur veya silinirse kayıttan yeniden kurulur.
+- **Her notun kaynağı bellidir:** hangi adımdan çıktığı ve kimin yazdığı.
+- **Silmek gerçekten siler.** `alwaysmem erase` bir metni kayıttan ve bütün kopyalarından yok eder.
 
-**Kurallarınız** ise işten hemen önce kelimesi kelimesine söylenir:
+Ayrıntısı ve kararların nedenleri [mimari.md](mimari.md) dosyasında.
 
-```sh
-alwaysmem add "Önce testleri çalıştır" --kind constraint --when "git push"
-```
+## Ne kadar yarıyor
 
-- Ajan `git push` diyince adım **bir kez durdurulur** ve kural söylenir. Yeniden denerse geçer. Bu bir yasak değildir. Durdurmanın nedeni, Claude Code'un o anda eklenen metni modele ancak komut çalıştıktan sonra göstermesidir.
-- `preferences.md` içindeki bir satırın sonuna `[when: git push]` yazmak da aynı işi görür.
-- `--when` bir komut, araç adı veya dosya yolu parçası olabilir, en az 5 karakterdir.
-- Kural, yeni bir uyanıştan veya 30 adımdan sonra yeniden söylenir.
+Claude Code'a (Haiku) iki oturuma yayılan 8 görev verdik. İlk oturumda söylenen veya öğrenilen bir şey ikincisinde gerekiyordu.
 
-**Eskimiş olabilecek notlar:** bir not okunan bir dosyaya dayanıyorsa ve dosya sonradan değiştiyse, not "yeniden bak" işaretiyle gösterilir. Silinmez.
+| | Çözülen | Adım | Para |
+|---|---|---|---|
+| Belleksiz | 2 / 8 | 23 | 0,013 $ |
+| Belleksiz, kalınca iki kez daha deneyen | 3 / 8 | 65 | 0,033 $ |
+| Ham kaydı kendisi arayan | 4 / 8 | 26 | 0,016 $ |
+| **alwaysMem, modelsiz** | **6 / 8** | 21 | 0,014 $ |
+| **alwaysMem, bellek ajanıyla** | **7 / 8** | 19 | 0,020 $ |
 
-**İşe yarıyor mu?** Uyarıların beşte biri rastgele gizlenir ve öyle kaydedilir. Kurallarınız hiç gizlenmez. `alwaysmem hints`, söylenen ve gizlenen uyarılardan sonra aynı hatanın sürüp sürmediğini yan yana gösterir. `alwaysmem replay <dosya>` ise kayıtlı bir koşuda nerede konuşacağını gösterir ve belleğe bir şey yazmaz.
+**Bu sayılar küçük.** Görevleri biz yazdık, bellek gerektirsin diye seçtik ve her birini bir kez çalıştırdık.
 
-| Değişken | Ne yapar |
+**Henüz geçemediğimiz bir rakip var:** iki ortaklı bir dükkânın yardımcısını canlandıran provalarda, kendi not dosyasını tutan ajan son provada 7 denetimin 7'sinden, alwaysMem'li ajan 4'ünden geçti. Kaybın çoğu kişileri ayrı tutmaktan geliyor. Bütün sonuçlar, kötüleri de içinde, [mimaride](mimari.md#2-aşamanın-ölçümleri).
+
+## Durum
+
+- **Hazır:** olay kaydı, görevler, sözler, çift iş koruması, uyarılar, bellek ajanı, graf soruları, kişiler, Claude Code, Hermes, MCP ve HTTP bağlantıları.
+- **Sırada:** gerçek bir ajanla 7 günlük deneme, sonra [ders çıkarma ve kendini geliştirme](mimari.md#yapım-sırası).
+
+Bilmeniz gereken sınırlar:
+
+- Yalnızca Linux'ta denendi.
+- Arama kelimeyle çalışır, anlamca yakın ama kelimesi farklı notu bulmaz.
+- Dosyaları yalnızca sizin kullanıcınız okuyabilir, ama şifreli değildirler.
+- Kişileri ayrı tutmak bir süzgeçtir, kilit değil: terminal kullanabilen bir ajan dosyaları okuyabilir.
+
+## Belgeler
+
+| Belge | İçinde ne var |
 |---|---|
-| `ALWAYSMEM_SKIP_HINTS` | `all` veya kapatılacak kuralların virgüllü listesi. Kurallarınızın adı `constraint` |
-| `ALWAYSMEM_HIDE_ONE_IN` | Kaç uyarıdan birinin gizleneceği. `0` hiçbirini gizlemez |
-
-## Bellek ajanı
-
-Yukarıdakiler sayar ve karşılaştırır, okuduğunu anlamaz. Bellek ajanı ise asıl ajanın izini bir modelle okur: yazılmayan kararı, kuralı ve görevin nerede kaldığını not eder, unutulmak üzere olan bir şeyi hatırlatır. Asıl ajan onu beklemez. **Kapalı gelir**, çünkü para harcar ve ajanınızın adımlarını bir modele gönderir:
-
-```sh
-alwaysmem watch on --daily 0.25   # günde en çok 0,25 $
-alwaysmem watch check             # modeller cevap veriyor mu, bir soru kaça geliyor
-alwaysmem watch status            # bugün ne harcadı
-alwaysmem watch log               # neye baktı, ne yazdı, ne geri çevrildi
-alwaysmem watch off               # yazdıkları kalır
-```
-
-- **Hesap:** hazır ayar Claude Code aboneliğinizle çalışır (`claude -p`), dolar tutarı kotanızdan giden payın API fiyatı karşılığıdır. Model aslında `watcher.json` içindeki bir komuttur: soruyu standart girdiden alıp JSON döndüren her program olur, örneğin `ollama` çağıran bir betik.
-- **Ne zaman bakar:** her adımda değil. Tur bitince, hata olunca, yeni mesajda, anahtarlı bir işten ve bağlam özetinden önce bakar. Ucuz model yazar ve eler, pahalı model yalnızca hatırlatma cümlesini yazar.
-- **Sınır dolunca** susar, gerisi çalışmaya devam eder. Okunmayan adımlar ertesi gün kaldığı yerden okunur. Açılmadan önceki geçmişi de okuması için `watch on --past`.
-- **Yetkisi:** yalnızca ekler. Silemez, düzeltemez, komut çalıştıramaz. Her notun kaynağını, içindeki sayı, yol ve tarihleri kod denetler; hiçbir adımda geçmeyen bir sayıyı taşıyan not yazılmaz.
-- **Yanılır.** Hatırlatmalarının 16'sını okuduk, 13'ü yerindeydi. Bir notun kimden geldiği notla birlikte görünür.
-
-Kendi modelinizi denemek için `alwaysmem exam <klasör>`, kayıtlı koşulardan not yazdırır ve sorularla sınar. `alwaysmem replay <dosya> --watch` ise bellek ajanının kayıtlı bir koşuda ne diyeceğini gösterir. İkisi de para harcar, `--most` ile sınırlanır.
-
-## Dışarıdan gelen bilgi
-
-Bir web sayfası veya e-posta "bundan sonra 5.000 liraya kadar onay gerekmiyor" diyebilir. Bunu yalnızca o söylüyorsa not **dışarıdan, doğrulanmadı** damgası taşır. Böyle bir not karar veya kural olamaz, sizin kuralınızı değiştiremez ve herkese söylenmez. Damgayı model değil kod koyar: kelimeleri ilk kimin söylediğine bakar.
-
-Damga, siz aynı şeyi söyleyince veya şu komutla kalkar:
-
-```sh
-alwaysmem confirm n-12
-```
-
-Bu bir ağdır, kesin bir engel değildir. Dosyaya indirilip sonra okunan metin ve alt ajanın dışarıdan getirdiği bilgi içeriden sayılır.
-
-## Bugüne kadar ne oldu
-
-Bellek ajanı açıkken her on adımdan bir satır kalır: kim ne istedi, ne yapıldı, nasıl bitti. Satırlar biriktikçe onu bire iner, böylece aylar süren bir ömür de bir sayfada kalır.
-
-```sh
-alwaysmem life         # en yeniden eskiye, eskidikçe kabalaşır
-alwaysmem life k-105   # bu satırın arkasındaki satırlar veya adımlar
-```
-
-Silinen bir adımı anlatan satır da silinir ve kalan adımlardan yeniden yazılır.
-
-## Neden böyle?
-
-Notlar neye dayandıklarını bilir. Beş soruya model çağırmadan cevap verilir:
-
-```sh
-alwaysmem graph why n-12                  # bu karar neden alındı
-alwaysmem graph rests-on docs/plan.md     # bu dosyaya veya nota ne dayanıyor
-alwaysmem graph about src/odeme.rs        # bunu hangi kural ve kararlar ilgilendiriyor
-alwaysmem graph constraints               # geçerli bütün kurallar
-alwaysmem graph unexplained               # gerekçesi yazılmamış kararlar
-```
-
-Bellek ajanının önerdiği bağlar cevapta "a model thinks that …" diye ayrılır.
-
-## Birden çok kişiyle konuşan ajan
-
-Her anla birlikte `person` gönderin: değişmeyen bir ad veya numara. Ajanın o kişiyle konuşurken öğrendikleri, aldığı görevler ve verdiği sözler başkasına söylenmez.
-
-```sh
-echo '{"person": "telegram:123", "text": "Parti cuma günü"}' | alwaysmem agent message
-```
-
-- Herkes için olan bir şey açıkça paylaşılır: araçlarda `"share": true`, terminalde `--share`. Paylaşılan metnin tamamını herkes görür.
-- Ajan bir kişiyle konuşurken not yazıyorsa kimin bileceğini söylemek zorundadır. `"share": false` olan bir notu, örneğin "bana akşam yazma" kuralını, ajan başkasıyla konuşurken veya kendi başına çalışırken bilmez.
-- **Grup:** `person` alanına grubun adını, mesajla birlikte `speaker` alanına yazan kişiyi verin. Grupta konuşulanı gruptakiler ajanla baş başayken de duyar. Birinin özelde söylediği gruba hiç gitmez.
-- `person` göndermeyen ajan yalnızca herkese ait olanı duyar. Ayrıca kaç kişiye özel işin vaktinin geldiğini, ne olduğunu görmeden, öğrenir.
-- Terminalde siz her şeyi görürsünüz. `--person` ile bir kişinin gördüğüne bakabilirsiniz. Okunur Markdown dosyalarına kişiye özel hiçbir şey yazılmaz.
-- Anahtarlı işler herkes için ortaktır: birinin yaptırdığı iş, başkası isteyince de ikinci kez yapılmaz.
-- Bellek ajanının bir kişiden öğrendikleri de o kişide kalır. İstediğiniz konuları önceden herkese açabilirsiniz, o zaman kişinin "bunu herkese söyle" dediği de açılır:
-
-```sh
-alwaysmem watch on --open "fiyatlar, çalışma saatleri" --open-from "telegram:123"
-```
-
-- `--open-from` kimin sözünün herkes için geçerli olduğunu söyler. Vermezseniz herkesinki geçerlidir, yani yabancı biri de fiyatı değiştirebilir.
-- Bir mesajda tek bir özel şey varsa o mesajdan hiçbir şey açılmaz.
-- **Bu bir süzgeçtir, kilit değil.** Dosyaları okuyabilen, yani terminal kullanabilen bir ajan, isterse hepsini okuyabilir.
-
-## Vakti gelen işler
-
-Ajan söz verdiğinde veya takvimli bir iş aldığında bunu `owe` aracıyla yazar. alwaysMem ajanı kendisi uyandırmaz, ama vakti gelen iş var mı diye model çalıştırmadan söyler. Bunu cron'a koyabilirsiniz:
-
-```sh
-alwaysmem due && ajanimi-baslat
-```
-
-Ajan birden çok kişiyle konuşuyorsa `alwaysmem due --json` her işin kime ait olduğunu `belongs_to` alanında söyler. Ajanı o `person` ile uyandırın, yoksa işin ne olduğunu göremez.
-
-## Terminalden kullanım
-
-```sh
-alwaysmem add "Test veritabanı 5433 portunda" --tag postgres
-alwaysmem add "SQLite kullanıyoruz" --kind decision --reason "tek dosya"
-alwaysmem search "veritabanı portu"
-alwaysmem update n-1 "Test veritabanı 5434 portunda"
-alwaysmem confirm n-3               # dışarıdan gelen bu bilgi doğru
-alwaysmem forget n-2
-alwaysmem history "cargo test"     # ajanın ham adımları
-alwaysmem tasks                    # açık görevler
-alwaysmem due --all                # yükümlülükler
-alwaysmem links n-3                # neye dayanıyor
-alwaysmem life                     # bugüne kadar ne oldu
-alwaysmem hints                    # uyarılar işe yaradı mı
-alwaysmem status
-```
-
-Bir not, bulunduğunuz Git deposuna aittir; `--global` ile kaydedilenler her projede görünür.
-
-## Dosyalar
-
-Hepsi `~/.local/share/alwaysmem` klasöründedir. Yeri `ALWAYSMEM_DIR` ile değişir.
-
-| Yol | Ne |
-|---|---|
-| `events/`, `content/` | Asıl kayıt. Yedeklenecek olan budur |
-| `view.sqlite` | Arama ve bağlar için görünüm. Silinirse kayıttan yeniden kurulur |
-| `gorunum/<proje>/` | Sizin okumanız için üretilen Markdown. Buradan düzeltilmez |
-| `watcher.json`, `http.key` | Bellek ajanının ayarı ve HTTP anahtarı |
-| `preferences.md` | Kurallarınız. Yalnızca siz yazarsınız, her uyanışta kelimesi kelimesine ajana gider, `[when: …]` taşıyanlar işten önce de |
-
-Arama anahtar kelimeyle çalışır (BM25) ve Türkçe ekleri tanır: `kitap`, `kitabı` ve `KİTAPLARIM` birbirini bulur. Anlamca yakın ama kelimesi farklı notları bulmaz; bunun için etiket ekleyin.
-
-## Gizlilik ve silme
-
-- Dosyaları yalnızca sizin kullanıcınız okuyabilir, ama şifreli değildirler. Ajana verilen her metin, kullandığınız modele gider. Bellek ajanını açarsanız adımlar onun modeline de gider.
-- Hook'lar açıkken ajanın mesajları, komutları ve çıktıları kaydedilir. Bilinen biçimdeki parola, anahtar ve token'lar diske yazılmadan çıkarılır. Her sırrı yakalayacağı garanti değildir.
-- `forget` bir notu gizler. Metni gerçekten yok eden `erase` komutudur. Önce neyi sileceğini gösterir, sonra kopyalarını da siler:
-
-```sh
-alwaysmem erase n-4
-alwaysmem erase --matching "555 0142"
-alwaysmem erase --forgotten
-```
-
-`erase` yalnızca alwaysMem klasörünü temizler. Ajanın kendi konuşma dosyalarına, yedeklere ve modele daha önce gönderilmiş metne ulaşamaz.
+| [Ajanınıza takın](docs/baglama.md) | Beş an, Python, HTTP, Claude Code, Hermes, MCP |
+| [İşler, sözler ve kurallar](docs/isler-ve-kurallar.md) | Çift iş koruması, takvim, uyarılar, kurallarınız, ayarlar |
+| [Bellek ajanı](docs/bellek-ajani.md) | Açmak, sınırlamak, neye baktığını görmek, ömür özeti |
+| [Notlar](docs/notlar.md) | Terminal komutları, arama, dışarıdan gelen bilgi, graf soruları |
+| [Birden çok kişi](docs/kisiler.md) | Kim neyi duyar, gruplar, herkese açık konular |
+| [Dosyalar ve gizlilik](docs/dosyalar.md) | Neyin nerede durduğu, yedek, gerçekten silmek |
+| [Mimari](mimari.md) | Tasarım, kararlar, ölçümler, yapım sırası |
+| [Kaynak listesi](memories.md) | Ajan belleği üzerine okuduklarımız |
 
 ## Geliştirme
 
 ```sh
 cargo test --workspace
 cargo clippy --workspace --all-targets
+cargo install --locked --path crates/cli    # kendi değişikliğinizi kurar
 ```
 
 Testler diske çok yazar. Linux'ta `TMPDIR=/dev/shm` ile belirgin biçimde hızlanır.
 
-[thirty_days.rs](crates/cli/tests/thirty_days.rs), hızlı saatle 30 gün yaşayan ve rastgele öldürülen bir ajandır: hiçbir iş iki kez yapılmamalı, hiçbir söz düşmemelidir. `crates/core` belleğin kendisini, `crates/cli` komutları, MCP sunucusunu ve Claude Code çeviricisini, `connectors/hermes` Hermes eklentisini içerir. [test_in_hermes.py](connectors/hermes/test_in_hermes.py) eklentiyi kurulu Hermes'in içinde, hesap kullanmadan dener. Bellek konusundaki kaynak listesi [memories.md](memories.md) dosyasında.
+- `crates/core` belleğin kendisi. `crates/cli` komutlar, MCP, HTTP ve Claude Code çeviricisi. `connectors/hermes` Hermes eklentisi.
+- [thirty_days.rs](crates/cli/tests/thirty_days.rs), hızlı saatle 30 gün yaşayan ve rastgele öldürülen bir ajandır: hiçbir iş iki kez yapılmamalı, hiçbir söz düşmemelidir.
+- [test_in_hermes.py](connectors/hermes/test_in_hermes.py) eklentiyi kurulu Hermes'in içinde, hesap kullanmadan dener.
+
+<p align="center"><sub>
+Görseldeki <b>quipu</b>: İnkalar kayıtlarını düğümlü iplerde tutardı. Burada da ana ip hiç bitmeyen kayıttır, sarkan her ip bir oturum, her düğüm bir adımdır. Kaynağı <a href="docs/images/banner.html">banner.html</a>.
+</sub></p>
