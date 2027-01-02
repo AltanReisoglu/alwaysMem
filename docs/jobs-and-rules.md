@@ -28,6 +28,8 @@ If the agent talks with several people, `alwaysmem due --json` says in `belongs_
 
 What you asked for and what the agent adds to it are kept apart. If you want a daily report and the agent decides to hold it back until Alice sends the figure, that goes into the field `added`. Later on it is told as the agent's own plan, which may change, and not as your wish.
 
+An agent can keep a promise and then forget to close it. So if a step since then has most of the words of a promise that is due, that step is told next to it: "It may be done already, by this step". Words alone prove nothing, so the agent decides. What must never happen twice needs [a key](#no-job-is-done-twice).
+
 ## When the agent is stuck
 
 alwaysMem watches the steps and adds a single hint when it is needed. It asks no model for that. The counts are on disk, so neither a restart nor a compaction loses them.

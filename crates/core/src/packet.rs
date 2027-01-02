@@ -160,6 +160,9 @@ impl Store {
             ))
         })?;
 
+        let mut due = due;
+        self.look_for_done(scope, &mut due)?;
+
         // Whoever wakes up for nobody in particular has to know that somebody is waiting, but not for what.
         let waiting = match context.person {
             Some(_) => 0,
@@ -399,6 +402,11 @@ fn due_line(due: &Due) -> Line {
         Some(key) => format!("- {id}DUE since {since}: {what}. Begin it with the key `{key}`."),
         None => format!("- {id}DUE since {since}: {what}"),
     };
+    if let (Some(step), Some(id)) = (&due.maybe_done, due.id) {
+        text.push_str(&format!(
+            "\n  It may be done already, by this step: {step}\n  If it is, don't do it again, and close {id}."
+        ));
+    }
     if due.missed > 0 {
         text.push_str(&format!(
             " {} earlier times passed while you were away. Don't make up for them.",

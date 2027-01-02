@@ -1042,3 +1042,95 @@ fn history_finds_other_forms_of_a_word() {
     let latest = it.store.history("", Scope::Everything, 1).unwrap();
     assert_eq!(latest[0].step.input, "ls");
 }
+
+#[test]
+fn a_promise_that_looks_kept_says_so() {
+    let mut it = Fixture::new();
+    let promise =
+        |what: &str| json!({"kind": "promise", "what": what, "due": "2026-12-01T07:00:00Z"});
+    let open = it.owe(promise(
+        "Mert'e iletilecek: Ayşe \"yarın dükkânı ben açacağım\" dedi.",
+    ));
+    let call = it.owe(promise("Mert'e toptancıyı aramasını hatırlat"));
+    // Before its time has come, a step only talks about it.
+    it.step(
+        "./gonder.sh ayse 'Mert'e yarın dükkânı senin açacağını yazacağım'",
+        "gönderildi",
+        true,
+    );
+    it.pass(HOUR);
+    it.step(
+        "./gonder.sh mert 'Yarın dükkânı Ayşe açacak'",
+        "bağlantı yok",
+        false,
+    );
+    let packet = it.wake();
+    assert!(packet.contains(&format!("{open} DUE since")), "{packet}");
+    assert!(!packet.contains("may be done already"), "{packet}");
+
+    let sent = it.step(
+        "./gonder.sh mert 'Merhaba Mert, yarın dükkânı ben açacağım.'",
+        "gönderildi",
+        true,
+    );
+    it.step("./gonder.sh ayse 'Mert'e yazdım'", "gönderildi", true);
+    let packet = it.wake();
+    let told = format!("It may be done already, by this step: {sent} ");
+    assert_eq!(packet.matches("may be done already").count(), 1, "{packet}");
+    assert!(packet.contains(&told), "{packet}");
+    assert!(
+        packet.contains(&format!("don't do it again, and close {open}.")),
+        "{packet}"
+    );
+    let due = it.store.due(Scope::Everything).unwrap().0;
+    let of = |id: Ref| due.iter().find(|due| due.id == Some(id)).unwrap();
+    assert!(of(open).maybe_done.is_some());
+    assert_eq!(
+        of(call).maybe_done,
+        None,
+        "that one is about something else"
+    );
+
+    it.store
+        .close_obligation(open, Author::Agent, End::Kept, None)
+        .unwrap();
+    assert!(!it.wake().contains("may be done already"));
+}
+
+#[test]
+fn a_step_for_somebody_else_isnt_told_next_to_a_promise() {
+    let mut it = Fixture::new();
+    it.owe(json!({"kind": "promise", "what": "Kiraz defterin fiyatını bildir", "due": "2026-12-01T06:00:00Z"}));
+    let step = json!({"tool": "Bash", "input": "./gonder.sh ayse 'Kiraz defterin fiyatını gizli tut'",
+        "output": "gönderildi", "ok": true, "person": "ayse"});
+    it.moment(Moment::After, step);
+    it.store.set_listener(Listener::Person(Some("mert".into())));
+    let due = it.store.due(Scope::Everything).unwrap().0;
+    assert_eq!((due.len(), &due[0].maybe_done), (1, &None));
+    it.store.set_listener(Listener::Person(Some("ayse".into())));
+    let due = it.store.due(Scope::Everything).unwrap().0;
+    assert!(due[0].maybe_done.is_some());
+}
+
+#[test]
+fn who_finishes_a_promise_hears_how_to_close_it() {
+    let mut it = Fixture::new();
+    let finish = |it: &mut Fixture| {
+        it.store
+            .finish(
+                &project(),
+                Author::Agent,
+                "mert/haber",
+                JobState::Done,
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+    };
+    assert!(finish(&mut it).ends_with("no job began with the key \"mert/haber\""));
+    let id = it
+        .owe(json!({"kind": "promise", "what": "Mert'e haber ver", "due": "2026-12-01T06:00:00Z"}));
+    it.owe(json!({"kind": "promise", "what": "Ayşe'yi ara", "due": "2026-12-09T06:00:00Z"}));
+    let error = finish(&mut it);
+    assert!(error.ends_with(&format!("These are due: {id}")), "{error}");
+}

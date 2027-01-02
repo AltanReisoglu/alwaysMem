@@ -28,6 +28,8 @@ Ajan birden çok kişiyle konuşuyorsa `alwaysmem due --json` her işin kime ait
 
 Sizin istediğiniz ile ajanın buna eklediği ayrı tutulur. Siz günlük rapor istediyseniz ve ajan "rakam Ayşe'den gelene kadar bekletirim" diye karar verdiyse, bu `added` alanına yazılır. Sonra sizin isteğiniz gibi değil, ajanın değişebilecek kendi planı olarak söylenir.
 
+Ajan bir sözü yerine getirip kapatmayı unutabilir. Bu yüzden vakti gelmiş bir sözün kelimelerinin çoğu, o zamandan sonraki bir adımda geçiyorsa o adım da yanında söylenir: "Bu adımla yapılmış olabilir". Yalnızca kelimeler bir şey kanıtlamaz, kararı ajan verir. Asla iki kez olmaması gereken işe [anahtar](#bir-iş-iki-kez-yapılmasın) gerekir.
+
 ## Takılınca
 
 alwaysMem adımları izler ve gerekince tek bir hatırlatma ekler. Bunun için model çağırmaz, sayaçlar diskte durduğu için yeniden başlatma ve bağlam özeti onları silmez.

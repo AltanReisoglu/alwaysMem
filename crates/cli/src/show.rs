@@ -182,8 +182,13 @@ pub fn due(due: &Due) -> String {
         .as_ref()
         .map(|key| format!(" (key {key:?})"))
         .unwrap_or_default();
+    let maybe_done = due
+        .maybe_done
+        .as_ref()
+        .map(|step| format!("\n  maybe done already, by this step: {step}"))
+        .unwrap_or_default();
     format!(
-        "{state} since {}: {id}{}{key}{}",
+        "{state} since {}: {id}{}{key}{}{maybe_done}",
         clock::local(due.since),
         told(&due.what, due.added.as_deref(), usize::MAX),
         only_for(&due.belongs_to)
