@@ -41,6 +41,8 @@ pub struct Remember {
     reason: Option<String>,
     /// When or where it holds, if not always.
     condition: Option<String>,
+    /// The last day on which it holds, such as 2026-12-31, or a time, such as `2026-12-31 18:00`. Only if that is known, as for "nothing goes live this week". After that you are no longer told.
+    until: Option<String>,
     /// Only for a `constraint` that goes with one kind of step: a piece of the command, such as `git push`, of the name of a tool, or of the path of a file that is written. Such a step is stopped once to tell you the constraint again.
     when: Option<String>,
     /// Numbers of the steps in the history that show it, such as k-12.
@@ -90,6 +92,8 @@ pub struct Update {
     text: String,
     /// Why it changed.
     reason: Option<String>,
+    /// The last day on which the new text holds, such as 2026-12-31, if that is known. The old one doesn't count for it.
+    until: Option<String>,
     /// Numbers of the steps in the history that show it, such as k-12.
     #[serde(default)]
     sources: Vec<Ref>,
@@ -272,6 +276,12 @@ pub fn call(store: &mut Store, context: &Context, name: &str, input: Value) -> R
     }
 }
 
+/// Models like to fill in what they could have left out.
+fn end(until: Option<String>) -> Result<Option<u64>> {
+    let until = until.filter(|text| !text.trim().is_empty());
+    Ok(until.map(|text| clock::end(&text)).transpose()?)
+}
+
 pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result<Reply> {
     if let (Some(person), None) = (&context.person, input.share) {
         // Either way it is lost on somebody or told to somebody, so this can't be guessed.
@@ -294,6 +304,7 @@ pub fn remember(store: &mut Store, context: &Context, input: Remember) -> Result
         reason: input.reason,
         condition: input.condition,
         when: input.when,
+        until: end(input.until)?,
         sources: input.sources,
         private: input.private,
         share,
@@ -370,6 +381,7 @@ pub fn update(store: &mut Store, context: &Context, input: Update) -> Result<Rep
     let note = NewNote {
         text: input.text,
         reason: input.reason,
+        until: end(input.until)?,
         sources: input.sources,
         ..NewNote::default()
     };

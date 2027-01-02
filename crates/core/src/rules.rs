@@ -223,9 +223,9 @@ impl Writer<'_> {
             .filter(|rule| rule.problem.is_none() && fits(step, &rule.when))
             .map(from_preference)
             .collect();
-        let mut notes = notes::with_steps(self.db(), context.project.as_deref())?;
+        let mut notes = notes::with_steps(self.db(), context.project.as_deref(), self.now())?;
         notes.retain(|note| note.when.as_deref().is_some_and(|when| fits(step, when)));
-        mark(self.db(), &mut notes)?;
+        mark(self.db(), self.now(), &mut notes)?;
         rules.extend(notes.iter().map(from_note));
         let mut due = Vec::new();
         for mut rule in rules {

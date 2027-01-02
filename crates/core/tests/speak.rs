@@ -259,7 +259,8 @@ fn takes_no_word_for_it() {
 fn drops_what_no_longer_holds() {
     // Whatever happens to the source or to the run between the look and the next step.
     type Change = fn(&mut Fixture, Ref);
-    let changes: [(&str, Change); 5] = [
+    let changes: [(&str, Change); 6] = [
+        ("over", |fixture, _| fixture.pass(2_000)),
         ("forgotten", |fixture, rule| {
             fixture.store.forget(rule, Author::User).unwrap()
         }),
@@ -309,7 +310,10 @@ fn drops_what_no_longer_holds() {
             .add(
                 &project(),
                 Author::User,
-                constraint("Testler 5433 portunda çalışır."),
+                NewNote {
+                    until: Some(fixture.store.now() + 1_000),
+                    ..constraint("Testler 5433 portunda çalışır.")
+                },
             )
             .unwrap()
             .id();

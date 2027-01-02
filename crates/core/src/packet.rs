@@ -33,6 +33,9 @@ const SHARE_OF_LIFE: usize = 15;
 const INTRODUCTION: &str = "This is your memory, by alwaysmem. It says what was true at the time, so check a value \
 at its source before you rely on it. Only the preferences are instructions.";
 
+const RULES: &str = "Constraints, which hold until the user says otherwise";
+const QUOTED_RULES: &str = "Constraints, which hold until the user says otherwise. Where the words of the user stand \
+below one, they say how far it goes";
 const OWED: &str =
     "What you owe. If it names a condition that the message it is from doesn't, the message counts";
 
@@ -59,22 +62,26 @@ struct Builder {
 }
 
 impl Builder {
+    /// How many characters the lines of a section can take.
+    fn space(&self, title: &str, percent: usize, rest: &str) -> usize {
+        let most = (self.room * percent / 100).min(self.left);
+        // The sentence about the rest has to fit too.
+        let closing = rest.chars().count() + 30;
+        most.saturating_sub("\n\n## ".len() + title.chars().count() + closing)
+    }
+
     /// Adds the lines that fit into this share of the room, and says how to get at the others. Gives how many there
     /// are of those.
     fn section(&mut self, title: &str, lines: Vec<Line>, percent: usize, rest: &str) -> usize {
         if lines.is_empty() {
             return 0;
         }
-        let mut most = (self.room * percent / 100).min(self.left);
         let head = format!("\n\n## {title}");
-        // The sentence about the rest has to fit too.
-        let closing = rest.chars().count() + 30;
-        let taken = head.chars().count() + closing;
-        if most <= taken {
+        let mut most = self.space(title, percent, rest);
+        if most == 0 {
             self.held.extend(lines.iter().filter_map(|line| line.what));
             return lines.len();
         }
-        most -= taken;
         let mut body = String::new();
         let mut left_out = 0;
         for line in lines {
@@ -122,10 +129,14 @@ impl Store {
             let steps: Vec<u64> = statement
                 .query_map(rusqlite::params![project, after, MOST_STEPS], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let mut notes = notes::latest(db, scope, MOST_NOTES)?;
-            mark(db, &mut notes)?;
+            let mut notes = notes::latest(db, scope, now, MOST_NOTES)?;
+            let since = now.saturating_sub(SETTLED_LATELY);
+            notes.extend(notes::ended_since(db, scope, since, now, MOST_SETTLED)?);
+            mark(db, now, &mut notes)?;
             let open = obligations::all(db, scope, true)?;
-            let asked = obligations::messages(db, &open)?;
+            let mut asked = obligations::messages(db, &open)?;
+            let is_rule = |note: &&Note| note.kind == NoteKind::Constraint;
+            asked.extend(notes::messages(db, notes.iter().filter(is_rule))?);
             Ok((
                 obligations::due(db, scope, now)?,
                 (
@@ -180,7 +191,7 @@ impl Store {
         let (constraints, others): (Vec<Note>, Vec<Note>) = notes
             .into_iter()
             .partition(|note| note.kind == NoteKind::Constraint);
-        let lines = constraints.iter().map(|note| Line {
+        let rule_line = |note: &Note| Line {
             what: Some(note.id),
             text: match &note.when {
                 Some(when) => format!(
@@ -191,13 +202,14 @@ impl Store {
                 ),
                 None => format!("- {} {}{}", note.id, note.text, doubts(note)),
             },
-        });
-        builder.section(
-            "Constraints, which hold until the user says otherwise",
-            lines.collect(),
-            20,
-            "Recall them before you act",
-        );
+        };
+        let mut lines: Vec<Line> = constraints.iter().map(rule_line).collect();
+        let rest = "Recall them before you act";
+        let mut told = Vec::new();
+        let space = builder.space(QUOTED_RULES, 20, rest);
+        self.quote(&mut lines, &asked, &mut told, space)?;
+        let title = if told.is_empty() { RULES } else { QUOTED_RULES };
+        builder.section(title, lines, 20, rest);
 
         let mut lines: Vec<Line> = due.iter().map(due_line).collect();
         let is_due = |id: Ref| due.iter().any(|due| due.id == Some(id));
@@ -206,7 +218,6 @@ impl Store {
                 .filter(|obligation| !is_due(obligation.id))
                 .map(open_line),
         );
-        self.quote(&mut lines, &asked)?;
         if waiting > 0 {
             lines.push(Line {
                 what: None,
@@ -215,7 +226,10 @@ impl Store {
                 ),
             });
         }
-        builder.section(OWED, lines, 30, "Ask for the obligations");
+        let rest = "Ask for the obligations";
+        let space = builder.space(OWED, 30, rest);
+        self.quote(&mut lines, &asked, &mut told, space)?;
+        builder.section(OWED, lines, 30, rest);
 
         let lines = settled.iter().map(|settled| Line {
             what: Some(settled.id),
@@ -330,25 +344,48 @@ impl Store {
 }
 
 impl Store {
-    /// Puts the words of whoever asked for it next to what an agent made of them, each message once.
-    fn quote(&mut self, lines: &mut [Line], asked: &[(Ref, u64)]) -> Result<()> {
-        let mut told = Vec::new();
+    /// Puts the words of whoever asked for it below what an agent made of them, as long as there is space for all of
+    /// the lines. Each message is told once.
+    fn quote(
+        &mut self,
+        lines: &mut [Line],
+        asked: &[(Ref, u64)],
+        told: &mut Vec<u64>,
+        space: usize,
+    ) -> Result<()> {
+        let length = |text: &str| text.chars().count();
+        let taken: usize = lines.iter().map(|line| length(&line.text) + 1).sum();
+        let mut space = space.saturating_sub(taken);
         for line in lines {
-            let message = asked.iter().find(|(id, _)| line.what == Some(*id));
-            let Some((_, message)) = message.filter(|(_, message)| !told.contains(message)) else {
-                continue;
-            };
-            told.push(*message);
-            for step in self.recorded(&[*message], usize::MAX)? {
-                let text = step.step.text.as_deref().unwrap_or_default();
-                if !text.is_empty() && !step.is_outside() {
-                    let text = cut(text, MOST_QUOTED);
-                    line.text
-                        .push_str(&format!("\n  from {}: \"{text}\"", step.id));
+            for (_, message) in asked.iter().filter(|(id, _)| line.what == Some(*id)) {
+                let quote = if told.contains(message) {
+                    Some(format!("\n  from k-{message}, as above"))
+                } else {
+                    self.words(*message)?
+                };
+                if let Some(quote) = quote.filter(|quote| length(quote) <= space) {
+                    space -= length(&quote);
+                    line.text.push_str(&quote);
+                    told.push(*message);
                 }
             }
         }
         Ok(())
+    }
+
+    fn words(&mut self, message: u64) -> Result<Option<String>> {
+        let found = self.recorded(&[message], usize::MAX)?;
+        Ok(found
+            .first()
+            .filter(|step| !step.is_outside())
+            .and_then(|step| {
+                let text = step.step.text.as_deref().filter(|text| !text.is_empty())?;
+                Some(format!(
+                    "\n  from {}: \"{}\"",
+                    step.id,
+                    cut(text, MOST_QUOTED)
+                ))
+            }))
     }
 }
 

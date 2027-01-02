@@ -692,6 +692,40 @@ fn a_rule_stops_claude_code_once() {
 }
 
 #[test]
+fn a_note_can_have_a_last_day() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    let run = |arguments: &[&str]| run(data.path(), project.path(), arguments);
+    run(&["add", "Ayşe izinde", "--until", "2199-12-30"]).unwrap();
+    let list = run(&["list"]).unwrap();
+    assert!(list.contains("until: 2199-12-30"), "{list}");
+    let late = run(&["add", "Ali izinde", "--until", "2020-01-01"]).unwrap_err();
+    assert!(late.contains("2020-01-01 is over already"), "{late}");
+
+    let (mut client, _) = Client::newer(data.path(), project.path());
+    let mut save = |tool: &str, note: Value| client.call(tool, note);
+    save(
+        "remember",
+        json!({"text": "Can izinde", "until": "2199-12-31 18:00"}),
+    )
+    .unwrap();
+    save("remember", json!({"text": "Ece çalışıyor", "until": ""})).unwrap();
+    save(
+        "update",
+        json!({"id": "n-1", "text": "Ayşe raporlu", "until": "2199-11-30"}),
+    )
+    .unwrap();
+    let wrong = save("remember", json!({"text": "Su kesik", "until": "haftaya"})).unwrap_err();
+    assert!(wrong.contains("is no time"), "{wrong}");
+    client.stop();
+    let list = run(&["list"]).unwrap();
+    assert!(
+        list.contains("until: 2199-12-31 18:00") && list.contains("until: 2199-11-30"),
+        "{list}"
+    );
+    assert_eq!(list.matches("until: ").count(), 2, "{list}");
+}
+
+#[test]
 fn replays_a_recorded_run() {
     let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
     let mut lines = Vec::new();

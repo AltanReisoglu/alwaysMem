@@ -12,7 +12,7 @@ use rusqlite::params;
 
 use crate::error::Result;
 use crate::event::{Context, Kind, Ref};
-use crate::notes::{self, Note, Scope};
+use crate::notes::{self, Note, Over, Scope};
 use crate::search::{affinity, fold, wanted};
 use crate::store::Writer;
 use crate::trace::{Recorded, Step, brief};
@@ -279,7 +279,14 @@ pub(crate) fn of_latest(
     ids.dedup();
     let steps = writer.recorded(&ids)?;
     let scope = Scope::Project(context.project.as_deref());
-    let known = notes::search_notes(db, text, scope, LIKELY_NOTES)?;
+    let known = notes::search_notes(
+        db,
+        text,
+        scope,
+        writer.now(),
+        Over::CountsHalf,
+        LIKELY_NOTES,
+    )?;
     Ok(Voices::new(&known, &steps).origin(text, sources))
 }
 

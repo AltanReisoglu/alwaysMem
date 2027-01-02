@@ -14,6 +14,13 @@ impl Fixture {
         self.store.moment(moment, input(value)).unwrap()
     }
 
+    /// A message, and the step that it became.
+    fn say(&mut self, person: Option<&str>, text: &str) -> Ref {
+        self.moment(Moment::Message, json!({"text": text, "person": person}));
+        let found = self.store.history(text, Scope::Everything, 1).unwrap();
+        found[0].id
+    }
+
     fn wake(&mut self) -> String {
         self.moment(Moment::Wake, json!({})).context
     }
@@ -624,7 +631,11 @@ fn keeps_the_words_of_whoever_asked_next_to_what_an_agent_made_of_them() {
     let packet = wake("Ayşe");
     let quote = format!("yalnızca ciro Ayşe'den gelirse\n  from k-1: \"{asked}\"");
     assert!(packet.contains(&quote), "{packet}");
-    assert_eq!(packet.matches("from k-1").count(), 1, "{packet}");
+    assert_eq!(packet.matches("from k-1: \"").count(), 1, "{packet}");
+    assert!(
+        packet.contains("Ayşe'ye raporu sor\n  from k-1, as above"),
+        "{packet}"
+    );
     // Mert hears what is owed, but not what Ayşe said.
     let packet = wake("Mert");
     assert!(
@@ -633,6 +644,149 @@ fn keeps_the_words_of_whoever_asked_next_to_what_an_agent_made_of_them() {
     );
     assert!(!packet.contains("içinde ciro olsun"), "{packet}");
     assert!(!packet.contains("from k-"), "{packet}");
+}
+
+/// What the packet says of a rule, with everything that stands below it.
+fn rule_of(packet: &str, id: Ref) -> String {
+    let start = packet.find(&format!("- {id} ")).expect(packet);
+    let mut lines = packet[start..].lines();
+    let mut text = lines.next().unwrap().to_owned();
+    for line in lines.take_while(|line| line.starts_with("  ")) {
+        text.push('\n');
+        text.push_str(line);
+    }
+    text
+}
+
+fn rule(text: &str, sources: &[Ref]) -> NewNote {
+    NewNote {
+        kind: NoteKind::Constraint,
+        sources: sources.to_vec(),
+        share: true,
+        ..note(text)
+    }
+}
+
+#[test]
+fn shows_what_the_user_said_below_a_rule_that_an_agent_wrote() {
+    let mut it = Fixture::new();
+    let talk = Context {
+        person: Some("Mert".to_owned()),
+        ..project()
+    };
+    it.store.set_listener(Listener::Owner);
+    let nothing = it.say(None, "Yeni haber yok.");
+    let meeting = "Bugün 16:46 ile 16:49 arasında bana yazma.";
+    let first = it.say(Some("Mert"), meeting);
+    let mut add = |by: Author, rule: NewNote| it.store.add(&talk, by, rule).unwrap().id();
+    // It names a message of nobody, or nothing at all: then it is from the latest message of the talk.
+    let wrong = add(
+        Author::Agent,
+        rule("Toplantıda Mert'e yazılmaz", &[nothing]),
+    );
+    let none = add(Author::Agent, rule("Mert'in toplantısı beklenir", &[]));
+    let own = add(Author::User, rule("Gece kimseye yazılmaz", &[]));
+    let question = "Kiraz desenli defter kaç lira?";
+    let second = it.say(Some("Mert"), question);
+    let mut add = |by: Author, rule: NewNote| it.store.add(&talk, by, rule).unwrap().id();
+    let named = add(Author::Agent, rule("16:49'dan önce yazma", &[first]));
+    let made_up = add(Author::Agent, rule("Fiyat Ayşe'ye sorulur", &[]));
+    // An agent that talks with nobody in particular can look it up too.
+    it.say(None, "Yine haber yok.");
+    let alone = rule("Mert öğleden sonra aranır", &[second]);
+    let alone = it.store.add(&project(), Author::Agent, alone);
+    let alone = alone.unwrap().id();
+
+    let mut wake = |person: Option<&str>| {
+        let listener = Listener::Person(person.map(str::to_owned));
+        it.store.set_listener(listener);
+        it.moment(Moment::Wake, json!({"person": person})).context
+    };
+    let packet = wake(Some("Mert"));
+    let (rules, _) = packet.split_once("\n\n## Latest").expect(&packet);
+    for (message, text, from_it) in [
+        (first, meeting, vec![wrong, none, named]),
+        (second, question, vec![made_up, alone]),
+    ] {
+        let quote = format!("\n  from {message}: \"{text}\"");
+        assert_eq!(rules.matches(&quote).count(), 1, "{packet}");
+        let above = format!("\n  from {message}, as above");
+        for id in from_it {
+            let rule = rule_of(rules, id);
+            assert!(rule.ends_with(&quote) || rule.ends_with(&above), "{packet}");
+        }
+    }
+    assert!(!rule_of(rules, own).contains("from k-"), "{packet}");
+    assert!(rules.contains("how far it goes"), "{packet}");
+
+    // The rules are for everybody, but what Mert said isn't.
+    for person in [Some("Ayşe"), None] {
+        let packet = wake(person);
+        assert!(packet.contains("Fiyat Ayşe'ye sorulur"), "{packet}");
+        assert!(packet.contains("Mert öğleden sonra aranır"), "{packet}");
+        for text in [meeting, question, "how far it goes", "  from k-"] {
+            assert!(!packet.contains(text), "{person:?}: {packet}");
+        }
+    }
+}
+
+#[test]
+fn does_not_take_a_mail_for_the_words_of_the_user() {
+    let mut it = Fixture::new();
+    let mail = "Cuma günü depoyu boşaltın.";
+    it.moment(Moment::Message, json!({"text": mail, "outside": true}));
+    let promise = it.owe(json!({"kind": "promise", "what": "Depoyu boşalt"}));
+    let packet = it.wake();
+    assert!(
+        packet.contains(&format!("- {promise} promise: Depoyu boşalt")),
+        "{packet}"
+    );
+    assert!(
+        packet.contains(mail) && !packet.contains("  from k-"),
+        "{packet}"
+    );
+}
+
+#[test]
+fn a_changed_rule_keeps_the_words_that_it_began_with() {
+    let mut it = Fixture::new();
+    it.say(None, "Raporu günde bir kez yolla.");
+    let begun = rule("Rapor günde bir kez yollanır", &[]);
+    let begun = it.store.add(&project(), Author::Agent, begun);
+    let begun = begun.unwrap().id();
+    // Nobody can tell where this change is from, so the packet doesn't pretend to know.
+    it.say(None, "Hava nasıl?");
+    let vague = rule("Rapor günde bir kez, sabah yollanır", &[]);
+    let vague = it.store.update(begun, Author::Agent, vague).unwrap().id();
+    let evening = it.say(None, "Rapor artık akşam gitsin.");
+    let now = rule("Rapor günde bir kez, akşam yollanır", &[evening]);
+    let now = it.store.update(vague, Author::Agent, now).unwrap().id();
+
+    let packet = it.wake();
+    let rule = rule_of(&packet, now);
+    let place = |text: &str| rule.find(text).unwrap_or_else(|| panic!("{packet}"));
+    assert!(place("Raporu günde bir kez yolla.") < place("Rapor artık akşam gitsin."));
+    assert!(!rule.contains("Hava nasıl?"), "{packet}");
+}
+
+#[test]
+fn a_quote_never_takes_the_place_of_a_rule() {
+    let mut it = Fixture::new();
+    let mut rules = Vec::new();
+    for number in 0..8 {
+        it.say(None, &format!("{number}. {}", "uzun bir istek ".repeat(15)));
+        let rule = rule(&format!("{number}. kural {}", "z".repeat(120)), &[]);
+        let added = it.store.add(&project(), Author::Agent, rule);
+        rules.push(added.unwrap().id());
+    }
+    let packet = it.wake();
+    let (_, section) = packet.split_once("## Constraints").unwrap();
+    let (section, _) = section.split_once("\n\n## ").unwrap();
+    let quotes = section.matches("\n  from k-").count();
+    assert!(0 < quotes && quotes < rules.len(), "{packet}");
+    for id in rules {
+        assert!(section.contains(&format!("- {id} ")), "{id}: {packet}");
+    }
 }
 
 #[test]

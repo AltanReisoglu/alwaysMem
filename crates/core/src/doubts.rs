@@ -8,7 +8,7 @@ use std::time::UNIX_EPOCH;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
-use crate::clock::local;
+use crate::clock::{local, until};
 use crate::error::Result;
 use crate::event::Ref;
 use crate::notes::Note;
@@ -23,6 +23,13 @@ const TOLERANCE: u64 = 2_000;
 
 pub(crate) fn doubts(note: &Note) -> String {
     let mut text = String::new();
+    match note.until {
+        Some(end) if note.is_over => {
+            text.push_str(&format!(" (over: it held until {})", until(end)));
+        }
+        Some(end) => text.push_str(&format!(" (until {})", until(end))),
+        None => {}
+    }
     if note.outside {
         text.push_str(" (from outside, the user hasn't confirmed it)");
     }
@@ -38,12 +45,13 @@ pub(crate) fn doubts(note: &Note) -> String {
     text
 }
 
-/// Marks the notes whose files have changed, and those that are from a talk with somebody else.
-pub(crate) fn mark(db: &Connection, notes: &mut [Note]) -> Result<()> {
+/// Marks the notes that are over or whose files have changed, and those that are from a talk with somebody else.
+pub(crate) fn mark(db: &Connection, now: u64, notes: &mut [Note]) -> Result<()> {
     let mut is_elsewhere = db.prepare_cached(
         "SELECT EXISTS (SELECT 1 FROM note WHERE id = ?1 AND event NOT IN (SELECT id FROM heard_event WHERE id = event))",
     )?;
     for note in notes {
+        note.is_over = note.ended(now);
         if let Ref::Note(id) = note.id {
             note.elsewhere = is_elsewhere.query_row([id], |row| row.get(0))?;
         }

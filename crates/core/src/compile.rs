@@ -11,7 +11,7 @@ use crate::clock::local;
 use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Context, Draft, Ref};
-use crate::notes::{self, Note, Scope};
+use crate::notes::{self, Note, Over, Scope};
 use crate::reflex::{self, Finding, Hint, Rule};
 use crate::speak;
 use crate::store::{Store, Writer};
@@ -69,9 +69,10 @@ impl Store {
     /// Notes that match, without those that this run has in its context already. Only the first ones will be told.
     pub(crate) fn unseen(&mut self, context: &Context, query: &str) -> Result<Vec<Note>> {
         let run = context.run();
+        let now = self.now();
         self.read(|db| {
             let scope = Scope::Project(context.project.as_deref());
-            let found = notes::search_notes(db, query, scope, 4 * MOST_NOTES)?;
+            let found = notes::search_notes(db, query, scope, now, Over::LeftOut, 4 * MOST_NOTES)?;
             let mut kept = Vec::new();
             for note in found {
                 if !is_shown(db, &run, note.id)? {
@@ -79,7 +80,7 @@ impl Store {
                 }
             }
             let told = kept.len().min(MOST_NOTES);
-            mark(db, &mut kept[..told])?;
+            mark(db, now, &mut kept[..told])?;
             Ok(kept)
         })
     }

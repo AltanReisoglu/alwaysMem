@@ -59,6 +59,9 @@ enum Command {
         /// Tell a constraint again right before a step that does this, such as "git push"
         #[arg(short, long)]
         when: Option<String>,
+        /// The last day on which it holds, such as 2026-12-31, or a time, such as "2026-12-31 18:00"
+        #[arg(short, long)]
+        until: Option<String>,
         /// A word to find it by. Repeat it for more
         #[arg(short, long = "tag")]
         tags: Vec<String>,
@@ -90,7 +93,13 @@ enum Command {
         all: bool,
     },
     /// Correct a note. The old text stays behind the new one
-    Update { id: Ref, text: String },
+    Update {
+        id: Ref,
+        text: String,
+        /// The last day on which the new text holds, such as 2026-12-31
+        #[arg(short, long)]
+        until: Option<String>,
+    },
     /// Say that a note is true although it came from outside, such as from a web page or a mail
     Confirm { id: Ref },
     /// Hide a note. Its text stays on disk until `erase`
@@ -337,6 +346,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
             kind,
             reason,
             when,
+            until,
             tags,
             global,
             private,
@@ -351,6 +361,7 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
                 },
                 reason,
                 when,
+                until: until.map(|text| clock::end(&text)).transpose()?,
                 tags,
                 private,
                 share,
@@ -370,9 +381,10 @@ fn run(arguments: Arguments) -> Result<ExitCode> {
         Command::List { limit, all } => {
             println!("{}", show::notes(&store.recent(scope(all), limit)?));
         }
-        Command::Update { id, text } => {
+        Command::Update { id, text, until } => {
             let note = NewNote {
                 text,
+                until: until.map(|text| clock::end(&text)).transpose()?,
                 ..NewNote::default()
             };
             let new = store.update(id, Author::User, note)?.id();

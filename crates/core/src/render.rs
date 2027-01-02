@@ -8,7 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use crate::clock::{day, local};
+use crate::clock::{day, local, until};
 use crate::content::folder;
 use crate::error::Result;
 use crate::event::Author;
@@ -79,10 +79,11 @@ impl Store {
 
     /// The three files, or `None` for one that has nothing to say.
     fn texts(&mut self, project: Option<&str>) -> Result<[Option<String>; 3]> {
+        let now = self.now();
         let (mut notes, mut tasks, mut open) = self.read(|db| {
             let scope = Scope::Project(project);
             Ok((
-                notes::latest(db, scope, usize::MAX)?,
+                notes::latest(db, scope, now, usize::MAX)?,
                 tasks::open(db, scope)?,
                 obligations::all(db, scope, true)?,
             ))
@@ -174,6 +175,10 @@ fn write_note(text: &mut String, note: &Note) {
         let _ = write!(text, "\n### {}{kind}\n\n{}\n\n", note.id, note.text);
     }
     let _ = write!(text, "- Geçerli: {}'dan beri", day(note.updated_at));
+    if let Some(end) = note.until {
+        // Nobody writes the file again on that day.
+        let _ = write!(text, ", son geçerli gün: {}", until(end));
+    }
     if let Some(condition) = &note.condition {
         let _ = write!(text, ", {condition}");
     }

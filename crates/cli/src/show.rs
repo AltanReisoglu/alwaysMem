@@ -32,6 +32,10 @@ pub fn notes(notes: &[Note]) -> String {
                 text.push_str(&format!("\n{name}: {value}"));
             }
         }
+        if let Some(end) = note.until {
+            let is_over = if note.is_over { ", so it is over" } else { "" };
+            text.push_str(&format!("\nuntil: {}{is_over}", clock::until(end)));
+        }
         if !note.sources.is_empty() {
             let sources: Vec<String> = note.sources.iter().map(|id| id.to_string()).collect();
             text.push_str(&format!("\nsource: {}", sources.join(", ")));

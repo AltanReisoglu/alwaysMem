@@ -10,12 +10,14 @@ use rusqlite::{OptionalExtension, params};
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use crate::clock::local;
+use jiff::civil::Date;
+
+use crate::clock::{self, local};
 use crate::error::Result;
 use crate::event::{Author, Body, Context, Kind, Ref};
 use crate::grounds::Grounds;
 use crate::life;
-use crate::notes::{self, Added, NewNote, Note, NoteKind, Proposal, Scope};
+use crate::notes::{self, Added, NewNote, Note, NoteKind, Over, Proposal, Scope};
 use crate::ontology::LinkKind;
 use crate::open::{self, Door, Open};
 use crate::origin::{Origin, Voices};
@@ -106,6 +108,10 @@ with the reason if somebody gave one. Everything else is a `fact`. What the user
 \"don't send it now\" or \"only this file for today\", is no rule. It ends with this work, and a later agent that takes \
 it for a rule refuses what the user asks for then. If the work goes on later, it belongs in `task`, or else nowhere.
 
+`until`: the last day on which the note is true, if somebody has named that day. \"Nothing goes live before Monday the \
+4th\" is a `constraint` until the 3rd, and \"Ayşe is away until the 12th\" is a `fact` until the 12th. Mostly nobody \
+has named one, and then it is empty. It is also empty for a visit or a deadline, since its date stays true.
+
 Task. If the work isn't finished, or the memory below has an open task for it, say in `task` what has changed: what \
 is done, what comes next, what was tried and didn't work, and why. `id` is the id of the open task, or `new`. A new \
 one needs `goal`, `purpose` and `next`. A small thing that was asked and answered in one go is no task, and then `id` \
@@ -145,6 +151,7 @@ fn schema() -> Value {
                 "link": one_of(&["supersedes", "contradicts", "depends_on", "affects"]),
                 "to": {"type": "string", "description": "The id of a note such as n-12. For `affects` also a path"},
             })),
+            "until": {"type": "string", "description": "The last day on which it holds, such as 2026-12-31. Mostly empty"},
         })),
         "task": object(json!({
             "id": text,
@@ -185,6 +192,7 @@ struct Written {
     kind: NoteKind,
     reason: String,
     condition: String,
+    until: String,
     sources: Vec<String>,
     links: Vec<Proposed>,
     is_private: Option<bool>,
@@ -397,13 +405,14 @@ fn material(writer: &Writer, context: &Context, after: u64, until: u64) -> Resul
         query.push_str(&brief(&step.step.input, 200));
         query.push(' ');
     }
-    let mut known = notes::of_kind(db, scope, NoteKind::Constraint, MOST_CONSTRAINTS)?;
-    for note in notes::search_notes(db, &query, scope, MOST_NOTES)? {
+    let now = writer.now();
+    let mut known = notes::of_kind(db, scope, NoteKind::Constraint, now, MOST_CONSTRAINTS)?;
+    for note in notes::search_notes(db, &query, scope, now, Over::LeftOut, MOST_NOTES)? {
         if !known.iter().any(|other| other.id == note.id) {
             known.push(note);
         }
     }
-    doubts::mark(db, &mut known)?;
+    doubts::mark(db, now, &mut known)?;
     material.section(
         "Memory: notes that may have to do with it",
         known.iter().map(note_line).collect(),
@@ -582,6 +591,19 @@ impl Seen {
             .filter(|step| self.first.is_some_and(|first| *step >= first))
     }
 
+    /// The last moment of a note, if its sources name that day or the next one, as in "not before Monday". Without it
+    /// the note is told for too long, and that does less harm than an end that nobody meant.
+    fn end(&self, text: &str, sources: &[Ref]) -> Option<u64> {
+        let text = text.trim();
+        let (day, time) = text.split_at_checked("2026-12-31".len())?;
+        let day = day.parse::<Date>().ok()?;
+        let grounds = self.say(sources);
+        let is_named = |day: Date| grounds.missing(&day.to_string()).is_none();
+        let holds = is_named(day) || time.is_empty() && day.tomorrow().is_ok_and(is_named);
+        let has_time = grounds.missing(time.trim_start_matches('T')).is_none();
+        (holds && has_time).then(|| clock::end(text).ok()).flatten()
+    }
+
     /// The steps that a text rests on. If they don't say all that is exact in it, those that do are added.
     /// Fails with what nobody has said.
     fn sources(&self, text: &str, steps: Vec<Ref>) -> std::result::Result<Vec<Ref>, String> {
@@ -729,6 +751,25 @@ fn check_note(
             *part = None;
         }
     }
+    let from_user: Vec<Ref> = sources
+        .iter()
+        .filter(|source| {
+            let step = &seen.steps[source];
+            step.kind == Kind::Message && !step.is_outside()
+        })
+        .copied()
+        .collect();
+    let kind = match note.kind {
+        // What a web page says has to hold is no rule of the user.
+        NoteKind::Constraint if from_user.is_empty() => NoteKind::Fact,
+        kind => kind,
+    };
+    // Only the user says how long a rule of theirs holds.
+    let until = match kind {
+        NoteKind::Constraint => seen.end(&note.until, &from_user),
+        _ => seen.end(&note.until, &sources),
+    };
+    let until = until.filter(|end| *end >= writer.now());
     let hidden = notes::hidden_texts(writer.db())?;
     if repeats(&json!([text, reason, condition]), &hidden) {
         return Ok(Err("it repeats what was forgotten".to_owned()));
@@ -748,7 +789,9 @@ fn check_note(
                 .texts
                 .iter()
                 .map(|(what, (text, _))| (what, text.as_str()));
-            let said = [Some(&text), condition.as_ref()].into_iter().flatten();
+            let end = until.map(clock::until);
+            let said = [Some(&text), condition.as_ref(), end.as_ref()];
+            let said = said.into_iter().flatten();
             let said: Vec<&str> = said.map(String::as_str).collect();
             door.check(&said.join(". "), &sources, texts, &seen.public)
         }
@@ -759,19 +802,16 @@ fn check_note(
     let mut proposes = Vec::new();
     if let Some(same) = same_note(writer, context, &text, &everything)? {
         let is_opened = is_kept.is_none() && same.belongs_to.is_some();
-        if !is_opened && (!same.outside || origin != Origin::User) {
+        let is_moved = until.is_some() && until != same.until;
+        if !is_opened && !is_moved && (!same.outside || origin != Origin::User) {
             return Ok(Err(format!("{} says the same", same.id)));
         }
-        // Now it is the word of the user, or for everybody.
+        // Now it is the word of the user, for everybody, or holds for another time.
         proposes.push(Proposal {
             link: LinkKind::Supersedes,
             to: same.id.to_string(),
         });
     }
-    let is_from_user = sources.iter().any(|source| {
-        let step = &seen.steps[source];
-        step.kind == Kind::Message && !step.is_outside()
-    });
     for each in note.links {
         let to = each.to.trim_matches(['[', ']', '`', ' ']).to_owned();
         let holds = match (each.link, to.parse::<Ref>()) {
@@ -808,13 +848,10 @@ fn check_note(
     let note = NewNote {
         share: is_kept.is_none(),
         text,
-        kind: match note.kind {
-            // What a web page says has to hold is no rule of the user.
-            NoteKind::Constraint if !is_from_user => NoteKind::Fact,
-            kind => kind,
-        },
+        kind,
         reason,
         condition,
+        until,
         sources,
         proposes,
         ..NewNote::default()
@@ -900,7 +937,8 @@ fn same_note(
     everything: &str,
 ) -> Result<Option<Note>> {
     let scope = Scope::Project(context.project.as_deref());
-    let notes = notes::search_notes(writer.db(), text, scope, 5)?;
+    let now = writer.now();
+    let notes = notes::search_notes(writer.db(), text, scope, now, Over::LeftOut, 5)?;
     Ok(notes
         .into_iter()
         .find(|note| is_same(&note.text, text) || is_part_of(everything, &note.everything())))

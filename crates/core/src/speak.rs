@@ -15,7 +15,7 @@ use crate::doubts::{doubts, mark};
 use crate::error::Result;
 use crate::event::{Author, Context, Kind, Ref};
 use crate::grounds::Grounds;
-use crate::notes::{self, Note, NoteKind, Scope};
+use crate::notes::{self, Note, NoteKind, Over, Scope};
 use crate::obligations;
 use crate::people;
 use crate::reflex::{self, Finding, Rule};
@@ -234,12 +234,13 @@ pub(crate) fn material(
     until: u64,
 ) -> Result<Option<Material>> {
     let db = writer.db();
+    let now = writer.now();
     let scope = Scope::Project(context.project.as_deref());
     let steps = latest_steps(writer, context, until, MOST_STEPS)?;
 
     let path = writer.store().preferences_path();
     let preferences = fs::read_to_string(path).unwrap_or_default();
-    let mut constraints = notes::of_kind(db, scope, NoteKind::Constraint, MOST_CONSTRAINTS)?;
+    let mut constraints = notes::of_kind(db, scope, NoteKind::Constraint, now, MOST_CONSTRAINTS)?;
     // What the latest message and the latest steps are about.
     let mut query = String::new();
     let message = steps.iter().rev().find(|step| step.kind == Kind::Message);
@@ -254,11 +255,11 @@ pub(crate) fn material(
             query.push(' ');
         }
     }
-    let mut others = notes::search_notes(db, &query, scope, 2 * MOST_NOTES)?;
+    let mut others = notes::search_notes(db, &query, scope, now, Over::LeftOut, 2 * MOST_NOTES)?;
     others.retain(|note| note.kind != NoteKind::Constraint);
     others.truncate(MOST_NOTES);
-    mark(db, &mut constraints)?;
-    mark(db, &mut others)?;
+    mark(db, now, &mut constraints)?;
+    mark(db, now, &mut others)?;
     let mut open = tasks::open(db, scope)?;
     open.truncate(MOST_TASKS);
     let mut owed = obligations::all(db, scope, true)?;
@@ -410,7 +411,7 @@ fn closer(writer: &Writer, context: &Context, hunch: &Hunch) -> Result<Option<Ma
         let line = match what {
             Ref::Note(_) => {
                 let mut note = [notes::current(db, what)?];
-                mark(db, &mut note)?;
+                mark(db, writer.now(), &mut note)?;
                 note_line(&note[0]).1
             }
             Ref::Event(number) => match writer.recorded(&[number])?.pop() {
@@ -646,6 +647,7 @@ pub(crate) fn source(writer: &Writer, what: Ref) -> Result<Option<(String, u64)>
     Ok(match what {
         Ref::Note(_) => notes::current(db, what)
             .ok()
+            .filter(|note| !note.ended(writer.now()))
             .map(|note| (note.everything(), note.updated_at)),
         Ref::Task(_) => tasks::open(db, Scope::Everything)?
             .iter()

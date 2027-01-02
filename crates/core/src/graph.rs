@@ -46,6 +46,7 @@ impl Store {
     pub fn ask(&mut self, context: &Context, ask: Ask, what: Option<&str>) -> Result<Vec<Found>> {
         let project = context.project.as_deref();
         let scope = Scope::Project(project);
+        let now = self.now();
         let what = what.map(str::trim).filter(|what| !what.is_empty());
         let need = |example: &str| {
             what.ok_or_else(|| {
@@ -59,12 +60,12 @@ impl Store {
             }
             Ask::RestsOn => {
                 let what = need("k-12, n-12 or src/main.rs")?;
-                self.read(|db| resting_on(db, what, project))
+                self.read(|db| resting_on(db, now, what, project))
             }
             Ask::About => {
                 let what = need("src/main.rs")?;
                 let preferences = self.preferences_with_steps();
-                let mut found = self.read(|db| about(db, what, scope, project))?;
+                let mut found = self.read(|db| about(db, now, what, scope, project))?;
                 for rule in preferences {
                     if rule.problem.is_none() && fits_path(what, &rule.when) {
                         found.push(Found {
@@ -77,14 +78,14 @@ impl Store {
                 Ok(found)
             }
             Ask::Constraints => self.read(|db| {
-                let mut notes = notes::of_kind(db, scope, NoteKind::Constraint, usize::MAX)?;
-                mark(db, &mut notes)?;
+                let mut notes = notes::of_kind(db, scope, NoteKind::Constraint, now, usize::MAX)?;
+                mark(db, now, &mut notes)?;
                 Ok(notes.iter().map(|note| tell(note, by(note))).collect())
             }),
             Ask::Unexplained => self.read(|db| {
-                let mut notes = notes::of_kind(db, scope, NoteKind::Decision, usize::MAX)?;
+                let mut notes = notes::of_kind(db, scope, NoteKind::Decision, now, usize::MAX)?;
                 notes.retain(|note| note.reason.is_none());
-                mark(db, &mut notes)?;
+                mark(db, now, &mut notes)?;
                 Ok(notes.iter().map(|note| tell(note, by(note))).collect())
             }),
         }
@@ -96,6 +97,7 @@ impl Store {
                 "{name} is no note and no task. They look like n-12 and g-12"
             ))
         })?;
+        let now = self.now();
         let (mut found, sources) = self.read(|db| match what {
             Ref::Task(_) => {
                 let task = tasks::heard(db, what)?;
@@ -114,7 +116,7 @@ impl Store {
             }
             _ => {
                 let mut note = [notes::current(db, what)?];
-                mark(db, &mut note)?;
+                mark(db, now, &mut note)?;
                 let [note] = note;
                 let mut found = vec![tell(&note, by(&note))];
                 let reason = match &note.reason {
@@ -152,7 +154,7 @@ impl Store {
                         "supersedes?" => "a model thinks that it took the place of this",
                         _ => "a model thinks that both can't be true",
                     };
-                    found.extend(name_it(db, &target, how)?);
+                    found.extend(name_it(db, now, &target, how)?);
                 }
                 Ok((found, note.sources))
             }
@@ -178,7 +180,7 @@ impl Store {
                 for task in targets(db, &source.to_string(), "part_of")? {
                     if task != name && !tasks.iter().any(|known| known.what == task) {
                         let how = format!("{source} was a part of it");
-                        tasks.extend(name_it(db, &task, &how)?);
+                        tasks.extend(name_it(db, now, &task, &how)?);
                     }
                 }
             }
@@ -214,7 +216,7 @@ fn tell(note: &Note, how: String) -> Found {
 }
 
 /// What this is, if whoever is listening may hear of it and it still holds. A file is its own name.
-fn name_it(db: &Connection, what: &str, how: &str) -> Result<Option<Found>> {
+fn name_it(db: &Connection, now: u64, what: &str, how: &str) -> Result<Option<Found>> {
     let text = match what.parse::<Ref>() {
         Ok(id @ Ref::Note(_)) => {
             let note = match notes::current(db, id) {
@@ -223,7 +225,7 @@ fn name_it(db: &Connection, what: &str, how: &str) -> Result<Option<Found>> {
                 Err(error) => return Err(error),
             };
             let mut note = [note];
-            mark(db, &mut note)?;
+            mark(db, now, &mut note)?;
             return Ok(Some(tell(&note[0], how.to_owned())));
         }
         Ok(id @ Ref::Task(_)) => match tasks::heard(db, id) {
@@ -264,7 +266,7 @@ fn sources_of(db: &Connection, what: Ref) -> Result<Vec<Ref>> {
 }
 
 /// Every note, task or obligation that comes from this, or that would need another look if it changed.
-fn resting_on(db: &Connection, what: &str, project: Option<&str>) -> Result<Vec<Found>> {
+fn resting_on(db: &Connection, now: u64, what: &str, project: Option<&str>) -> Result<Vec<Found>> {
     let (what, is_file) = match what.parse::<Ref>() {
         Ok(id) if people::is_kept(db, id)? => return Err(Error::NotFound(id)),
         Ok(id) => (id.to_string(), false),
@@ -273,7 +275,7 @@ fn resting_on(db: &Connection, what: &str, project: Option<&str>) -> Result<Vec<
     let mut found: Vec<Found> = Vec::new();
     let mut take = |origin: &str, how: String| -> Result<()> {
         if !found.iter().any(|known| known.what == origin) {
-            found.extend(name_it(db, origin, &how)?);
+            found.extend(name_it(db, now, origin, &how)?);
         }
         Ok(())
     };
@@ -315,12 +317,24 @@ fn resting_on(db: &Connection, what: &str, project: Option<&str>) -> Result<Vec<
 }
 
 /// The constraints and decisions that go with a file, those that are surest first.
-fn about(db: &Connection, what: &str, scope: Scope, project: Option<&str>) -> Result<Vec<Found>> {
+fn about(
+    db: &Connection,
+    now: u64,
+    what: &str,
+    scope: Scope,
+    project: Option<&str>,
+) -> Result<Vec<Found>> {
     let name = path(what, project);
     let full = name.strip_prefix("file:").unwrap_or(&name);
-    let mut notes = notes::of_kind(db, scope, NoteKind::Constraint, usize::MAX)?;
-    notes.extend(notes::of_kind(db, scope, NoteKind::Decision, usize::MAX)?);
-    mark(db, &mut notes)?;
+    let mut notes = notes::of_kind(db, scope, NoteKind::Constraint, now, usize::MAX)?;
+    notes.extend(notes::of_kind(
+        db,
+        scope,
+        NoteKind::Decision,
+        now,
+        usize::MAX,
+    )?);
+    mark(db, now, &mut notes)?;
     let short = full.rsplit('/').next().unwrap_or(full);
     let mut linked = db.prepare_cached(
         "SELECT kind FROM link WHERE origin = ?1 AND target = ?2 AND kind IN ('affects?', 'depends_on?')",
