@@ -115,7 +115,10 @@ has named one, and then it is empty. It is also empty for a visit or a deadline,
 Task. If the work isn't finished, or the memory below has an open task for it, say in `task` what has changed: what \
 is done, what comes next, what was tried and didn't work, and why. `id` is the id of the open task, or `new`. A new \
 one needs `goal`, `purpose` and `next`. A small thing that was asked and answered in one go is no task, and then `id` \
-is empty. Leave empty whatever hasn't changed.
+is empty. Leave empty whatever hasn't changed. `requirements` are only what the user asked for, and `source` is the \
+message that says so. What the agent chose itself is none, such as whom it asks for a figure or that it waits for \
+the answer, even if it told somebody so. Don't put such a condition into `next` either. Once the thing that it waited \
+for is there, no matter who brought it, the next step is the work itself.
 
 `sources` and `source`: the ids of the new steps that say so, such as k-12.
 
@@ -164,7 +167,7 @@ fn schema() -> Value {
                     "description": "`verified` if a step that went well shows it"},
                 "source": text,
             })),
-            "requirements": texts,
+            "requirements": list(json!({"what": text, "source": text})),
             "tried": list(json!({"what": text, "why": text, "source": text})),
             "questions": texts,
             "answered": texts,
@@ -199,6 +202,12 @@ struct Written {
 }
 
 #[derive(Deserialize)]
+struct Required {
+    what: String,
+    source: String,
+}
+
+#[derive(Deserialize)]
 struct Proposed {
     link: LinkKind,
     to: String,
@@ -212,7 +221,7 @@ struct Change {
     purpose: String,
     next: String,
     done: Vec<Finished>,
-    requirements: Vec<String>,
+    requirements: Vec<Required>,
     tried: Vec<Tried>,
     questions: Vec<String>,
     answered: Vec<String>,
@@ -586,6 +595,11 @@ impl Seen {
         self.steps.contains_key(&what).then_some(what)
     }
 
+    fn is_from_user(&self, step: &Ref) -> bool {
+        let step = self.steps.get(step);
+        step.is_some_and(|step| step.kind == Kind::Message && !step.is_outside())
+    }
+
     fn new_step(&self, name: &str) -> Option<Ref> {
         self.step(name)
             .filter(|step| self.first.is_some_and(|first| *step >= first))
@@ -753,10 +767,7 @@ fn check_note(
     }
     let from_user: Vec<Ref> = sources
         .iter()
-        .filter(|source| {
-            let step = &seen.steps[source];
-            step.kind == Kind::Message && !step.is_outside()
-        })
+        .filter(|source| seen.is_from_user(source))
         .copied()
         .collect();
     let kind = match note.kind {
@@ -1035,17 +1046,19 @@ fn check_task(
             });
         }
     }
-    for (list, texts, known) in [
-        (
-            &mut new.requirements,
-            &change.requirements,
-            &before.requirements,
-        ),
-        (&mut new.questions, &change.questions, &before.questions),
-    ] {
-        let texts = texts.iter().filter_map(|text| holds(text));
-        list.extend(texts.filter(|text| !known.contains(text)));
+    for required in change.requirements {
+        // An agent that waits for an answer sets no rule for those who come later.
+        let source = seen.step(&required.source);
+        if source.is_some_and(|source| seen.is_from_user(&source))
+            && let Some(what) = holds(&required.what)
+            && !before.requirements.contains(&what)
+        {
+            new.requirements.push(what);
+        }
     }
+    let questions = change.questions.iter().filter_map(|text| holds(text));
+    new.questions
+        .extend(questions.filter(|text| !before.questions.contains(text)));
     new.answered = change.answered;
     new.answered
         .retain(|question| before.questions.contains(question));

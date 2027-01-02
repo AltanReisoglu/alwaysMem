@@ -234,7 +234,7 @@ fn only_proposes_that_a_note_is_out_of_date() {
 fn keeps_the_task_up_to_date() {
     let mut fixture = Fixture::new();
     let store = &mut fixture.store;
-    message(store, "Giriş sayfasını taşı, mobil sürüm için gerekiyor");
+    let asked = message(store, "Giriş sayfasını taşı, mobil sürüm için gerekiyor");
     let ran = step(store, "make login", "ok", true);
     let failed = step(store, "make mobile", "Error: no such target mobile", false);
     end(store, "Giriş sayfası taşındı, mobil hedefi kaldı.");
@@ -242,7 +242,12 @@ fn keeps_the_task_up_to_date() {
     let item = |what: &str, status: &str, source: Ref| json!({"what": what, "status": status, "source": source});
     let task = json!({
         "id": "new", "goal": "Giriş sayfası taşınmış olsun", "purpose": "Mobil sürüm için gerekiyor",
-        "next": "Mobil hedefini yaz", "requirements": ["En geç 2031 yılında bitsin"],
+        "next": "Mobil hedefini yaz", "requirements": [
+            {"what": "En geç 2031 yılında bitsin", "source": asked},
+            {"what": "Mobil sürüm için taşınsın", "source": asked},
+            {"what": "Mobil hedefi yazılmadan taşınmaz", "source": failed},
+            {"what": "Mobil hedefi beklenir", "source": "k-999"},
+        ],
         "done": [item("Giriş sayfası taşındı", "verified", ran), item("Mobil hedefi", "verified", failed)],
         "tried": [{"what": "make mobile", "why": "Böyle bir hedef yok", "source": failed}],
         "questions": [], "answered": [], "settings": [{"name": "PORT", "value": "9999"}], "is_finished": false,
@@ -258,9 +263,11 @@ fn keeps_the_task_up_to_date() {
         "a step that failed shows nothing"
     );
     assert_eq!(task.tried[0].source, Some(failed));
-    assert!(
-        task.requirements.is_empty() && task.settings.is_empty(),
-        "nobody said that"
+    assert!(task.settings.is_empty(), "nobody said that");
+    assert_eq!(
+        task.requirements,
+        ["Mobil sürüm için taşınsın"],
+        "only the user asks for something"
     );
 
     // The first agent writes into it itself, and knows better what comes next.

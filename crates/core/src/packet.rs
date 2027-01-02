@@ -9,7 +9,7 @@ use crate::error::Result;
 use crate::event::{Context, Ref};
 use crate::life;
 use crate::notes::{self, Note, NoteKind, Scope};
-use crate::obligations::{self, Due, Obligation};
+use crate::obligations::{self, Due, Obligation, told};
 use crate::people::Listener;
 use crate::store::Store;
 use crate::tasks::{self, Outcome, Status, StoredTask};
@@ -391,7 +391,7 @@ impl Store {
 
 fn due_line(due: &Due) -> Line {
     let since = local(due.since);
-    let what = cut(&due.what, 400);
+    let what = told(&due.what, due.added.as_deref(), 400);
     let id = due.id.map(|id| format!("{id} ")).unwrap_or_default();
     let mut text = match &due.key {
         Some(key) if due.unknown => format!(
@@ -416,7 +416,7 @@ fn open_line(obligation: &Obligation) -> Line {
         "- {} {}: {}",
         obligation.id,
         what.kind.name(),
-        cut(&what.what, 400)
+        told(&what.what, what.added.as_deref(), 400)
     );
     if let Some(person) = &what.person {
         text.push_str(&format!(" (for {person})"));

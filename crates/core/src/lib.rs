@@ -49,7 +49,7 @@ pub use graph::{Ask, Found};
 pub use life::{Line, Opened, ROOM as ROOM_OF_A_LIFE};
 pub use notes::{Added, MAX_TEXT_BYTES, NewNote, Note, NoteKind, Proposal, Scope};
 pub use obligations::{
-    Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule,
+    Begin, Day, Due, End, Job, JobState, NewObligation, Obligation, ObligationKind, Schedule, told,
 };
 pub use open::Open;
 pub use packet::{DEFAULT_ROOM, describe_task};

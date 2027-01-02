@@ -26,6 +26,8 @@ alwaysmem due && start-my-agent
 
 If the agent talks with several people, `alwaysmem due --json` says in `belongs_to` whose each job is. Wake the agent with that `person`, or it won't see what the job is.
 
+What you asked for and what the agent adds to it are kept apart. If you want a daily report and the agent decides to hold it back until Alice sends the figure, that goes into the field `added`. Later on it is told as the agent's own plan, which may change, and not as your wish.
+
 ## When the agent is stuck
 
 alwaysMem watches the steps and adds a single hint when it is needed. It asks no model for that. The counts are on disk, so neither a restart nor a compaction loses them.

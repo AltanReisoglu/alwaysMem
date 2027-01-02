@@ -731,6 +731,47 @@ fn shows_what_the_user_said_below_a_rule_that_an_agent_wrote() {
 }
 
 #[test]
+fn tells_what_an_agent_added_apart_from_what_was_asked_for() {
+    let mut it = Fixture::new();
+    it.say(
+        Some("Ayşe"),
+        "Her gün 10:00'da raporu yolla, içinde ciro olsun.",
+    );
+    let talk = Context {
+        person: Some("Ayşe".to_owned()),
+        ..project()
+    };
+    for (what, added) in [
+        ("Raporu ciroyla yolla", "Ciro Ayşe'den gelmezse yollama"),
+        ("Depoyu say", "  "),
+    ] {
+        let new = json!({
+            "kind": "schedule", "what": what, "added": added, "share": true,
+            "schedule": {"at": "10:00", "zone": "Europe/Istanbul"},
+        });
+        let new = serde_json::from_value(new).unwrap();
+        it.store.add_obligation(&talk, Author::Agent, new).unwrap();
+    }
+    // The time comes when the agent talks with nobody, who may not hear what Ayşe said.
+    let plan = "an agent's own plan, which nobody asked for and you may change";
+    for is_due in [false, true] {
+        let packet = it.wake();
+        let line = packet.lines().find(|line| line.contains("- y-1 ")).unwrap();
+        assert_eq!(line.contains("DUE"), is_due, "{packet}");
+        let told = format!("Raporu ciroyla yolla ({plan}: Ciro Ayşe'den gelmezse yollama)");
+        assert!(line.contains(&told), "{packet}");
+        assert_eq!(packet.matches(plan).count(), 1, "{packet}");
+        it.pass(2 * HOUR);
+    }
+    let (due, _) = it.store.due(Scope::Project(Some("/proje"))).unwrap();
+    assert_eq!(
+        due[0].added.as_deref(),
+        Some("Ciro Ayşe'den gelmezse yollama")
+    );
+    assert_eq!(due[1].added, None);
+}
+
+#[test]
 fn does_not_take_a_mail_for_the_words_of_the_user() {
     let mut it = Fixture::new();
     let mail = "Cuma günü depoyu boşaltın.";

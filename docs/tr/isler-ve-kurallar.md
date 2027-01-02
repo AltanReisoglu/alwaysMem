@@ -26,6 +26,8 @@ alwaysmem due && ajanimi-baslat
 
 Ajan birden çok kişiyle konuşuyorsa `alwaysmem due --json` her işin kime ait olduğunu `belongs_to` alanında söyler. Ajanı o `person` ile uyandırın, yoksa işin ne olduğunu göremez.
 
+Sizin istediğiniz ile ajanın buna eklediği ayrı tutulur. Siz günlük rapor istediyseniz ve ajan "rakam Ayşe'den gelene kadar bekletirim" diye karar verdiyse, bu `added` alanına yazılır. Sonra sizin isteğiniz gibi değil, ajanın değişebilecek kendi planı olarak söylenir.
+
 ## Takılınca
 
 alwaysMem adımları izler ve gerekince tek bir hatırlatma ekler. Bunun için model çağırmaz, sayaçlar diskte durduğu için yeniden başlatma ve bağlam özeti onları silmez.
