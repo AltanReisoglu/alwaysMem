@@ -3,8 +3,8 @@
 mod common;
 
 use alwaysmem_core::{
-    Author, Context, Errand, Moment, NewNote, Open, Plan, Purse, Question, Reader, Ref, Store,
-    Strength, TaskChange,
+    Added, Author, Context, Errand, Moment, NewNote, Open, Plan, Purse, Question, Reader, Ref,
+    Store, Strength, TaskChange,
 };
 use common::{Fixture, all, input, note, project};
 use serde_json::{Value, json};
@@ -802,4 +802,115 @@ fn a_sentence_that_is_too_long_stays_with_her() {
         assert_eq!(all(store).len(), 1);
         assert!(wake(store, "ayse").contains("95 lira"));
     }
+}
+
+/// In a real rehearsal the agent wrote the new price down for Ayşe alone. The model saw that and didn't write it again,
+/// so Mert was told the old one.
+#[test]
+fn everybody_hears_of_a_change_that_the_agent_wrote_down_for_one_person() {
+    let ayse = Context {
+        person: Some("ayse".to_owned()),
+        ..project()
+    };
+    let change = "Kiraz defterin fiyatını 95 liraya çıkardık.";
+    let closed = json!({"about": ["something else"], "private": "fiyat", "tell_everybody": false});
+    let cases = [
+        ("the change is open", change, None, true),
+        ("it isn't", change, Some(closed), false),
+        (
+            "she wants it kept",
+            "Kiraz defterin fiyatını 95 liraya çıkardık, aramızda.",
+            None,
+            false,
+        ),
+    ];
+    for (why, text, judgement, is_told) in cases {
+        let mut fixture = Fixture::new();
+        let store = &mut fixture.store;
+        let first = says(store, "ayse", GIFT);
+        let old = note("Kiraz desenli defter 85 TL, stokta 40 adet");
+        let Added::New { id: old, .. } = store.add(&ayse, Author::Agent, old).unwrap() else {
+            panic!("it is new");
+        };
+        let gift = note("Mert'in doğum gününe dolma kalem alındı");
+        store.add(&ayse, Author::Agent, gift).unwrap();
+        let sentences = judged(first, &["", "", "doğum günü sürprizi, dolma kalem"]);
+        let heard = told(store, prices(), sentences, json!([]));
+        assert_eq!(
+            heard.len(),
+            1,
+            "the agent had written it for her alone: {heard:?}"
+        );
+        assert!(
+            heard[0].contains("85 lira") && !heard[0].contains("kalem"),
+            "{heard:?}"
+        );
+
+        let next = says(store, "ayse", text);
+        let new = note("Kiraz desenli defter 95 TL, stokta 40 adet");
+        store.update(old, Author::Agent, new).unwrap();
+        let mut judgement = judgement.unwrap_or_else(|| open(next));
+        judgement["id"] = json!(next);
+        told(store, prices(), json!([judgement]), json!([]));
+        let mert = wake(store, "mert");
+        assert_eq!(mert.contains("95 liraya"), is_told, "{why}: {mert}");
+        assert_eq!(mert.contains("is newer"), is_told, "{why}: {mert}");
+        assert!(
+            !mert.contains("kalem") && !mert.contains("95 TL"),
+            "{why}: {mert}"
+        );
+    }
+}
+
+#[test]
+fn what_everybody_hears_already_is_not_told_twice() {
+    let ayse = Context {
+        person: Some("ayse".to_owned()),
+        ..project()
+    };
+    // Either the model has written it too, or the agent has shared it itself.
+    for (share, by_the_model) in [(false, true), (true, false)] {
+        let mut fixture = Fixture::new();
+        let store = &mut fixture.store;
+        let id = says(store, "ayse", "Kahve 95 lira oldu.");
+        let new = NewNote {
+            share,
+            ..note("Kahve artık 95 TL")
+        };
+        store.add(&ayse, Author::Agent, new).unwrap();
+        let notes = if by_the_model {
+            json!([one(PRICE, id, true)])
+        } else {
+            json!([])
+        };
+        let heard = told(store, prices(), json!([open(id)]), notes);
+        assert_eq!(heard.len(), 1, "{heard:?}");
+    }
+}
+
+#[test]
+fn the_rest_of_a_message_stays_private_after_the_agent_wrote_down_its_open_part() {
+    let mut fixture = Fixture::new();
+    let store = &mut fixture.store;
+    let ayse = Context {
+        person: Some("ayse".to_owned()),
+        ..project()
+    };
+    let first = says(store, "ayse", GIFT);
+    let price = note("Kiraz desenli defter 85 TL");
+    store.add(&ayse, Author::Agent, price).unwrap();
+    let sentences = judged(first, &["", "", "doğum günü sürprizi, dolma kalem"]);
+    assert_eq!(told(store, prices(), sentences, json!([])).len(), 1);
+
+    let next = says(store, "ayse", "Kiraz desenli ajanda 30 lira oldu.");
+    let mixed = one(
+        "Kiraz desenli ajanda 30 lira, dolma kalem alındı.",
+        next,
+        true,
+    );
+    let heard = told(store, prices(), json!([open(next)]), json!([mixed]));
+    assert!(
+        !heard.iter().any(|text| text.contains("kalem")),
+        "{heard:?}"
+    );
 }

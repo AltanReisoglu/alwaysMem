@@ -346,6 +346,27 @@ impl Door {
         self.private_word(text, texts, public, false)
     }
 
+    /// What the person said in the open part of a message about the same things as this text.
+    pub fn words(&self, message: &Ref, about: &str) -> Option<String> {
+        let opened = self.messages.get(message)?;
+        let about = wanted(about);
+        let is_meant = |text: &&String| {
+            let text = wanted(text);
+            about
+                .iter()
+                .any(|word| text.iter().any(|other| affinity(word, other) > 0.0))
+        };
+        let said = opened.open.iter().filter(is_meant);
+        let said: Vec<&str> = said.map(String::as_str).collect();
+        (!said.is_empty()).then(|| format!("{}: \"{}\"", opened.by, said.join(" ")))
+    }
+
+    /// Whether a part of this message stays private.
+    pub fn is_partly(&self, message: &Ref) -> bool {
+        let opened = self.messages.get(message);
+        opened.is_some_and(|opened| !opened.kept.is_empty())
+    }
+
     /// How everybody may hear a note, or what speaks against it.
     pub fn check<'a>(
         &self,
@@ -364,27 +385,12 @@ impl Door {
         }
         let private = self.private_word(note, texts, public, true);
         let private = private.map(|word| format!("{word:?} was only said in private"));
-        let is_partly = |what: &Ref| {
-            let opened = self.messages.get(what);
-            public.partly.contains(what) || opened.is_some_and(|opened| !opened.kept.is_empty())
-        };
+        let is_partly = |what: &Ref| public.partly.contains(what) || self.is_partly(what);
         if !sources.iter().any(is_partly) {
             return private.map_or(Ok(Told::AsItIs), Err);
         }
         // The words of a model could say more than what is open. Those of the person can't.
-        let about = wanted(note);
-        let said = sources.iter().filter_map(|source| {
-            let opened = self.messages.get(source)?;
-            let is_meant = |text: &&String| {
-                let text = wanted(text);
-                about
-                    .iter()
-                    .any(|word| text.iter().any(|other| affinity(word, other) > 0.0))
-            };
-            let said = opened.open.iter().filter(is_meant);
-            let said: Vec<&str> = said.map(String::as_str).collect();
-            (!said.is_empty()).then(|| format!("{}: \"{}\"", opened.by, said.join(" ")))
-        });
+        let said = sources.iter().filter_map(|source| self.words(source, note));
         let said: Vec<String> = said.collect();
         match said.is_empty() {
             true => Err("what is for everybody doesn't say it".to_owned()),

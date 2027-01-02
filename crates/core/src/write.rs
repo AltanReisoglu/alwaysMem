@@ -3,7 +3,7 @@
 //! The model only proposes. The code checks every piece on its own, and leaves out what doesn't hold: a source that
 //! the model never saw, a number that no source says, a constraint that no user has set. It can only add.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension, params};
@@ -689,6 +689,8 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
     });
     let private: Vec<Kept> = private.collect();
     let door = Door::new(open.as_ref(), &answer.messages, seen.new_steps(), &private);
+    // The messages that everybody hears of.
+    let mut told: BTreeSet<Ref> = BTreeSet::new();
     for note in answer.notes.into_iter().take(MOST_NEW) {
         let text = one_line(note["text"].as_str().unwrap_or_default());
         let is_for_everybody = open.is_some() && note["is_private"] == false;
@@ -707,6 +709,9 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
                     continue;
                 }
             };
+            if note.share {
+                told.extend(note.sources.iter().copied());
+            }
             match store.add_from(context, Author::Watcher, note, checked.origin) {
                 Ok(Added::New { id, .. }) => wrote.push(id),
                 Ok(Added::Existing(_)) => {}
@@ -715,6 +720,15 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+    let of_the_agent = untold(&store.write()?, context, &seen, &door, &told)?;
+    for note in of_the_agent {
+        match store.add_from(context, Author::Watcher, note, Origin::User) {
+            Ok(Added::New { id, .. }) => wrote.push(id),
+            Ok(Added::Existing(_)) => {}
+            Err(error) if error.is_refusal() => {}
+            Err(error) => return Err(error),
         }
     }
     if open.is_some() {
@@ -757,6 +771,61 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
         data["kept"] = kept.into();
     }
     Ok(data)
+}
+
+/// What the agent wrote down for one person, although it was said in an open sentence. The model doesn't write it again,
+/// so everybody else would still hear what was true before.
+fn untold(
+    writer: &Writer,
+    context: &Context,
+    seen: &Seen,
+    door: &Door,
+    told: &BTreeSet<Ref>,
+) -> Result<Vec<NewNote>> {
+    let (Some(Ref::Event(first)), Some(person)) = (seen.first, &context.person) else {
+        return Ok(Vec::new());
+    };
+    // For each message what was written down of it, and the messages that this was from before it was changed.
+    let mut written: BTreeMap<Ref, (Vec<String>, Vec<Ref>)> = BTreeMap::new();
+    for (event, note) in notes::written_for(writer.db(), person, first)? {
+        let mut new = seen.new_steps().filter(|step| step.kind == Kind::Message);
+        let named = new.find(|step| note.sources.contains(&step.id));
+        // A change doesn't say what it is from, but only a talk with this person can have led to it.
+        let new = seen.new_steps().filter(|step| step.kind == Kind::Message);
+        let latest = new.filter(|step| step.id < event).last();
+        let Some(message) = named.or(latest).map(|step| step.id) else {
+            continue;
+        };
+        if !told.contains(&message) {
+            let messages = notes::messages(writer.db(), [&note].into_iter())?;
+            let messages = messages.iter().map(|(_, id)| Ref::Event(*id));
+            let (texts, before) = written.entry(message).or_default();
+            texts.push(note.text);
+            before.extend(messages.filter(|before| *before != message));
+        }
+    }
+    let mut found = Vec::new();
+    for (message, (texts, before)) in written {
+        let words = door.words(&message, &texts.join(". "));
+        let Some(text) = words.filter(|text| text.chars().count() <= MOST_CHARACTERS) else {
+            continue;
+        };
+        let old = notes::shared_from(writer.db(), &before)?.into_iter();
+        let link = LinkKind::Supersedes;
+        let old = old.map(|old| Proposal {
+            link,
+            to: old.to_string(),
+        });
+        found.push(NewNote {
+            text,
+            sources: vec![message],
+            proposes: old.collect(),
+            share: true,
+            partly: door.is_partly(&message),
+            ..NewNote::default()
+        });
+    }
+    Ok(found)
 }
 
 /// That a person doesn't want to be written to, for everybody who could do it.

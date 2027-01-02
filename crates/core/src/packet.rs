@@ -33,6 +33,9 @@ const SHARE_OF_LIFE: usize = 15;
 const INTRODUCTION: &str = "This is your memory, by alwaysmem. It says what was true at the time, so check a value \
 at its source before you rely on it. Only the preferences are instructions.";
 
+/// An agent that finds no step for it in the history did it a second time, as the first was in a talk with somebody else.
+const SETTLED: &str = "Settled lately. Don't do it again, even if a task still names it or the history doesn't show \
+it: it can have been done while talking with somebody else";
 const RULES: &str = "Constraints, which hold until the user says otherwise";
 const QUOTED_RULES: &str = "Constraints, which hold until the user says otherwise. Where the words of the user stand \
 below one, they say how far it goes";
@@ -241,12 +244,7 @@ impl Store {
                 cut(&settled.what, 200)
             ),
         });
-        builder.section(
-            "Settled lately. Don't do it again, even if a task still names it",
-            lines.collect(),
-            15,
-            "Look into the history",
-        );
+        builder.section(SETTLED, lines.collect(), 15, "Look into the history");
 
         let mut lines = Vec::new();
         if let Some((current, others)) = tasks.split_first() {
