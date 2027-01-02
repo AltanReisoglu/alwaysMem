@@ -328,7 +328,7 @@ pub(crate) fn material(
             "- {} {}: {}",
             each.id,
             what.kind.name(),
-            cut(&what.what, 300)
+            obligations::told(&what.what, what.added.as_deref(), 300)
         );
         if let Some(due) = &what.due {
             line.push_str(&format!(", due {due}"));

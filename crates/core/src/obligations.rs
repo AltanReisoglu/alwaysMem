@@ -98,8 +98,11 @@ pub struct Schedule {
 #[serde(deny_unknown_fields)]
 pub struct NewObligation {
     pub kind: ObligationKind,
-    /// What was asked for or agreed to, without conditions that nobody named.
+    /// What was asked for or agreed to, and nothing else. Later on, every word of it counts as the wish of whoever asked.
     pub what: String,
+    /// What you add yourself, such as whom you ask for a missing figure, or what you do if it doesn't come. Nobody asked for that, so it is told as your own plan, which may change.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
     /// Who it was promised to, or who asked for it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub person: Option<String>,
@@ -131,7 +134,7 @@ pub enum End {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Change {
-    New(NewObligation),
+    New(Box<NewObligation>),
     Close { how: End, note: Option<String> },
 }
 
@@ -222,6 +225,9 @@ pub enum Begin {
 pub struct Due {
     pub id: Option<Ref>,
     pub what: String,
+    /// What an agent added to it on its own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub added: Option<String>,
     /// The key to begin it with.
     pub key: Option<String>,
     pub since: u64,
@@ -258,7 +264,7 @@ impl Store {
         let draft = Draft::new(Kind::Obligation, by)
             .about(id)
             .links(LinkKind::PartOf, new.task)
-            .body(context, &Change::New(new));
+            .body(context, &Change::New(Box::new(new)));
         writer.append(draft)?;
         Ok(id)
     }
@@ -344,11 +350,25 @@ impl Store {
     }
 }
 
+/// What is owed, and apart from it what an agent added, which nobody has to stick to.
+pub fn told(what: &str, added: Option<&str>, most: usize) -> String {
+    let what = cut(what, most);
+    match added {
+        Some(added) => format!(
+            "{what} (an agent's own plan, which nobody asked for and you may change: {})",
+            cut(added, most)
+        ),
+        None => what,
+    }
+}
+
 fn checked(mut new: NewObligation) -> Result<NewObligation> {
     new.what = new.what.trim().to_owned();
     if new.what.is_empty() {
         return Err(Error::Empty);
     }
+    new.added = new.added.map(|added| added.trim().to_owned());
+    new.added = new.added.filter(|added| !added.is_empty());
     if let Some(due) = &new.due {
         new.due = Some(read_time(due)?.to_string());
     }
@@ -895,6 +915,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                 found.push(Due {
                     id: Some(obligation.id),
                     what: what.what.clone(),
+                    added: what.added.clone(),
                     key: Some(key),
                     since,
                     unknown: matches!(state, Some(JobState::Planned | JobState::Unknown)),
@@ -908,6 +929,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                 found.push(Due {
                     id: Some(obligation.id),
                     what: what.what.clone(),
+                    added: what.added.clone(),
                     key: what.key.clone(),
                     since: time,
                     unknown: false,
@@ -929,6 +951,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
             found.push(Due {
                 id: None,
                 what: job.what.unwrap_or_else(|| job.key.clone()),
+                added: None,
                 key: Some(job.key),
                 since: job.at,
                 unknown: true,

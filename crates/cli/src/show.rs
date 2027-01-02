@@ -2,7 +2,7 @@
 
 use alwaysmem_core::{
     Count, Due, ELSEWHERE, Effect, Found, Line, Looked, Note, Obligation, Opened, Rule,
-    STEPS_AFTER, StoredTask, clock, describe_task,
+    STEPS_AFTER, StoredTask, clock, describe_task, told,
 };
 use serde_json::Value;
 
@@ -185,7 +185,7 @@ pub fn due(due: &Due) -> String {
     format!(
         "{state} since {}: {id}{}{key}{}",
         clock::local(due.since),
-        due.what,
+        told(&due.what, due.added.as_deref(), usize::MAX),
         only_for(&due.belongs_to)
     )
 }
@@ -194,7 +194,12 @@ pub fn obligations(due_now: &[Due], open: &[Obligation]) -> String {
     let mut lines: Vec<String> = due_now.iter().map(due).collect();
     lines.extend(open.iter().map(|each| {
         let what = &each.what;
-        let mut line = format!("{} {}: {}", each.id, what.kind.name(), what.what);
+        let mut line = format!(
+            "{} {}: {}",
+            each.id,
+            what.kind.name(),
+            told(&what.what, what.added.as_deref(), usize::MAX)
+        );
         for (name, value) in [
             ("for", &what.person),
             ("due", &what.due),

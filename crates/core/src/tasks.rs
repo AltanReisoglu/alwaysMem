@@ -93,6 +93,7 @@ pub struct TaskChange {
     pub next: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub items: Vec<Item>,
+    /// What somebody asked for, and not what you decided yourself.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub requirements: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]

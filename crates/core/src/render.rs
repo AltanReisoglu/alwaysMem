@@ -284,6 +284,9 @@ fn write_obligation(text: &mut String, obligation: &Obligation) {
         ObligationKind::Job => "dış iş",
     };
     let _ = write!(text, "- {} · {kind} · {}", obligation.id, what.what);
+    if let Some(added) = &what.added {
+        let _ = write!(text, " (ajanın eklediği: {added})");
+    }
     if let Some(person) = &what.person {
         let _ = write!(text, ", kişi: {person}");
     }
