@@ -3,6 +3,8 @@
 //! A job has a key, and a key is good for one time. It is taken before the job starts, so after a crash
 //! nobody has to guess: the job is done, or it hasn't begun, or somebody has to go and look.
 
+use std::collections::BTreeSet;
+
 use jiff::ToSpan;
 use jiff::civil::{Time, Weekday};
 use jiff::tz::TimeZone;
@@ -16,9 +18,10 @@ use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::notes::Scope;
 use crate::ontology::LinkKind;
+use crate::search::{affinity, wanted, words};
 use crate::store::{Store, Writer};
 
-use crate::trace::{Step, cut};
+use crate::trace::{Step, collect, cut};
 use crate::{command, people, redact, reflex, view};
 
 /// A shorter pattern would stop steps that it wasn't meant for.
@@ -30,6 +33,8 @@ const MOST_DAYS_BACK: usize = 4000;
 const MOST_STEPS_AGO: u64 = 1000;
 /// So many characters of what is owed are told where a step looks like it.
 const MOST_TOLD: usize = 120;
+/// So many of the latest steps are compared with what is due.
+const MOST_COMPARED: usize = 200;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -238,6 +243,9 @@ pub struct Due {
     /// The person to wake up for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub belongs_to: Option<String>,
+    /// A step since then that looks as if it had done it, on one line.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub maybe_done: Option<String>,
 }
 
 impl Store {
@@ -342,11 +350,75 @@ impl Store {
     /// What is due now, and when to look again.
     pub fn due(&mut self, scope: Scope) -> Result<(Vec<Due>, Option<u64>)> {
         let now = self.now();
-        self.read(|db| {
+        let (mut found, next) = self.read(|db| {
             let mut found = due(db, scope, now)?;
             found.retain(|due| due.id.is_some() || now.saturating_sub(due.since) >= PATIENCE);
             Ok((found, next(db, scope, now)?))
+        })?;
+        self.look_for_done(scope, &mut found)?;
+        Ok((found, next))
+    }
+
+    /// An agent may keep a promise and then forget to close it, and the next one would keep it a second time. Nobody
+    /// can be sure from the words alone, so the step that looks most like it is told next to it.
+    pub(crate) fn look_for_done(&mut self, scope: Scope, due: &mut [Due]) -> Result<()> {
+        // What has a key is stopped before it happens twice.
+        let is_promise = |due: &Due| due.id.is_some() && due.key.is_none();
+        let Some(since) = due
+            .iter()
+            .filter(|due| is_promise(due))
+            .map(|due| due.since)
+            .min()
+        else {
+            return Ok(());
+        };
+        let (all, project) = scope.parts();
+        let ids: Vec<u64> = self.read(|db| {
+            let mut statement = db.prepare_cached(
+                "SELECT id FROM heard_event WHERE (?1 OR project IS ?2) AND kind = 'after' AND ok IS NOT 0 AND at >= ?3
+                 ORDER BY id DESC LIMIT ?4",
+            )?;
+            let ids = statement.query_map(
+                params![all, project, since, MOST_COMPARED],
+                |row| row.get(0),
+            )?;
+            Ok(ids.collect::<rusqlite::Result<_>>()?)
+        })?;
+        let mut steps = self.recorded(&ids, usize::MAX)?;
+        steps.retain(|step| !step.step.harmless);
+        for due in due.iter_mut().filter(|due| is_promise(due)) {
+            let mut best = 0.0;
+            for step in steps.iter().filter(|step| step.at >= due.since) {
+                let likeness = likeness(&due.what, &step.step.input);
+                if likeness > best {
+                    best = likeness;
+                    due.maybe_done = Some(step.line(MOST_TOLD * 3));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How much of what is owed is in the input of a step, or 0 if it is less than half of the words.
+fn likeness(what: &str, input: &Value) -> f64 {
+    let mut said = BTreeSet::new();
+    collect(input, &mut |text| said.extend(words(text)));
+    // A single letter is what an apostrophe has cut off.
+    let mut wanted = wanted(what);
+    wanted.retain(|word| word.chars().count() > 1);
+    let found: Vec<f64> = wanted
+        .iter()
+        .map(|word| {
+            said.iter()
+                .map(|other| affinity(word, other))
+                .fold(0.0, f64::max)
         })
+        .filter(|affinity| *affinity > 0.0)
+        .collect();
+    match found.len() >= 2 && found.len() * 2 >= wanted.len() {
+        true => found.iter().sum(),
+        false => 0.0,
     }
 }
 
@@ -739,7 +811,20 @@ fn finish(
     let now = writer.now();
     let (key, owner, project) = resolve(writer.db(), context.project.as_deref(), key, now)?;
     let Some(before) = job(writer.db(), project.as_deref(), &key)? else {
-        return Error::invalid(format!("no job began with the key {key:?}"));
+        let scope = Scope::Project(project.as_deref());
+        let promises: Vec<String> = due(writer.db(), scope, now)?
+            .iter()
+            .filter(|due| due.key.is_none())
+            .filter_map(|due| Some(due.id?.to_string()))
+            .collect();
+        let hint = match promises.is_empty() {
+            true => String::new(),
+            false => format!(
+                ". A promise has no key: if you kept one, close it by its number. These are due: {}",
+                promises.join(", ")
+            ),
+        };
+        return Error::invalid(format!("no job began with the key {key:?}{hint}"));
     };
     if before.state == JobState::Done
         && state != JobState::Done
@@ -921,6 +1006,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                     unknown: matches!(state, Some(JobState::Planned | JobState::Unknown)),
                     missed,
                     belongs_to: obligation.belongs_to.clone(),
+                    maybe_done: None,
                 });
             }
         } else if let Some(due) = &what.due {
@@ -935,6 +1021,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                     unknown: false,
                     missed: 0,
                     belongs_to: obligation.belongs_to.clone(),
+                    maybe_done: None,
                 });
             }
         }
@@ -957,6 +1044,7 @@ pub(crate) fn due(db: &Connection, scope: Scope, now: u64) -> Result<Vec<Due>> {
                 unknown: true,
                 missed: 0,
                 belongs_to: job.belongs_to,
+                maybe_done: None,
             });
         }
     }

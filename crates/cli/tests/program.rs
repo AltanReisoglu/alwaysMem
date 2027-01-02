@@ -1162,3 +1162,26 @@ fn gives_an_exam_to_whoever_writes() {
         "{log}"
     );
 }
+
+#[test]
+fn the_clock_of_a_test_can_go_on() {
+    let (data, project) = (tempdir().unwrap(), tempdir().unwrap());
+    const DAYS: u128 = 10 * 24 * 60 * 60 * 1000;
+    let now = || {
+        let now = std::time::SystemTime::now();
+        now.duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis()
+    };
+    let before = now();
+    let added = program(data.path(), project.path())
+        .args(["add", "Ayşe izinde"])
+        .env("ALWAYSMEM_NOW", format!("+{DAYS}"))
+        .output()
+        .unwrap();
+    assert!(added.status.success());
+    let log = std::fs::read_to_string(data.path().join("events/000001.jsonl")).unwrap();
+    let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+    let at = u128::from(last["at"].as_u64().unwrap());
+    assert!((before + DAYS..=now() + DAYS).contains(&at), "{last}");
+}

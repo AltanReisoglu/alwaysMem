@@ -619,13 +619,17 @@ fn open(directory: Option<PathBuf>) -> Result<Store> {
         Some(directory) => directory,
         None => default_directory()?,
     };
-    // Lets a test live through a month in a minute.
-    let clock = match env::var("ALWAYSMEM_NOW") {
+    // Lets a test live through a month in a minute. With a `+` the clock goes on, so far ahead of the real one.
+    let clock: clock::Clock = match env::var("ALWAYSMEM_NOW") {
         Ok(now) => {
-            let now: u64 = now
+            let time: u64 = now
                 .parse()
                 .map_err(|_| "ALWAYSMEM_NOW has to be in milliseconds since 1970")?;
-            Box::new(move || now)
+            let system = clock::system();
+            match now.starts_with('+') {
+                true => Box::new(move || system() + time),
+                false => Box::new(move || time),
+            }
         }
         Err(_) => clock::system(),
     };
