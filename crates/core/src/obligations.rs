@@ -969,7 +969,7 @@ pub(crate) fn told_missed(writer: &mut Writer, context: &Context, due: &[Due]) -
 }
 
 /// The latest message before it in the same talk, which is what the agent was working on.
-fn asked(db: &Connection, before: u64, context: &Context) -> Result<Option<u64>> {
+pub(crate) fn asked(db: &Connection, before: u64, context: &Context) -> Result<Option<u64>> {
     let mut statement = db.prepare_cached(
         "SELECT id FROM event WHERE kind = 'message' AND id BETWEEN ?1 AND ?2 AND project IS ?3 AND person IS ?4
          ORDER BY id DESC LIMIT 1",

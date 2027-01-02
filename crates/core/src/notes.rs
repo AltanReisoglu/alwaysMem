@@ -14,7 +14,10 @@ use crate::origin::{self, Origin};
 use crate::people::Listener;
 use crate::search::{self, Posting, Postings, fold, words};
 use crate::store::{Store, Writer};
-use crate::{clock, doubts, rules, view};
+use crate::{clock, doubts, obligations, rules, view};
+
+/// So many of the messages behind the versions of a note are told with it.
+const MOST_MESSAGES: usize = 3;
 
 /// A note is a fact or a decision, and not a document.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -604,6 +607,63 @@ pub(crate) fn hidden_texts(db: &Connection) -> Result<HashSet<String>> {
         }
     }
     Ok(hidden)
+}
+
+/// The messages that agents made these of. A note that was changed can have several, the oldest first. Whoever is
+/// listening may not be allowed to hear them all.
+pub(crate) fn messages<'a>(
+    db: &Connection,
+    notes: impl Iterator<Item = &'a Note>,
+) -> Result<Vec<(Ref, u64)>> {
+    let mut found = Vec::new();
+    for note in notes.filter(|note| note.by != Author::User) {
+        let mut messages = Vec::new();
+        let mut version = Some(note.id);
+        while let Some(Ref::Note(id)) = version.filter(|_| messages.len() < MOST_MESSAGES) {
+            let row: Option<(u64, String)> = db
+                .prepare_cached("SELECT event, note FROM note WHERE id = ?1")?
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((event, text)) = row else { break };
+            let text = read_note(&text)?;
+            messages.extend(message(db, event, &text)?.map(|message| (note.id, message)));
+            version = text.replaces;
+        }
+        found.extend(messages.into_iter().rev());
+    }
+    Ok(found)
+}
+
+/// What this version of a note is from: a message that it names, or else the latest one before it in the same talk.
+fn message(db: &Connection, event: u64, note: &Note) -> Result<Option<u64>> {
+    let context = db
+        .prepare_cached("SELECT project, person FROM event WHERE id = ?1")?
+        .query_row([event], |row| {
+            Ok(Context {
+                project: row.get(0)?,
+                person: row.get(1)?,
+                ..Context::default()
+            })
+        })?;
+    let mut named = None;
+    for source in &note.sources {
+        if let (None, Ref::Event(source)) = (named, source) {
+            // In a talk with somebody, a message of nobody is only what woke the agent up.
+            named = db
+                .prepare_cached(
+                    "SELECT id FROM event WHERE id = ?1 AND kind = 'message'
+                     AND (person IS NOT NULL OR ?2 IS NULL)",
+                )?
+                .query_row(params![source, context.person], |row| row.get(0))
+                .optional()?;
+        }
+    }
+    match named {
+        Some(named) => Ok(Some(named)),
+        // A change doesn't say in which talk it was made.
+        None if note.replaces.is_some() => Ok(None),
+        None => obligations::asked(db, event, &context),
+    }
 }
 
 /// The note, if it still holds.

@@ -56,6 +56,7 @@ alwaysmem add "Önce testleri çalıştır" --kind constraint --when "git push"
 - `preferences.md` içindeki bir satırın sonuna `[when: git push]` yazmak da aynı işi görür.
 - `--when` bir komut, araç adı veya dosya yolu parçası olabilir, en az 5 karakterdir.
 - `--until 2027-01-10`, "bu hafta yayına çıkma" gibi bir kuralın son günüdür. O gün bitince kural hiçbir işi durdurmaz ve üç gün boyunca ajana bittiği söylenir. Her [notta](notlar.md#bir-süre-için-geçerli-olan) çalışır.
+- Kuralları ajan da kaydedebilir ve sözünüze sizin demediğiniz bir şey ekleyebilir. Bu yüzden uyanınca, ajanın yazdığı her kuralın altında sizin o mesajınız durur; yeter ki yer olsun ve o an dinleyen kişi bu mesajı duyabilsin.
 - Kural, yeni bir uyanıştan veya 30 adımdan sonra yeniden söylenir. Uyanınca gelen metinde zaten varsa sonraki 10 adımda iş durdurulmaz.
 - Durdurulan adımla aynı saniyede başlayan eşleri de durur, çünkü ajan nedenini henüz okumamıştır.
 
