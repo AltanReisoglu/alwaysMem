@@ -594,6 +594,10 @@ fn says_what_was_settled_in_a_talk_with_somebody_else() {
     let packet = wake("Ayşe");
     assert!(packet.contains(&format!("{told} done ")), "{packet}");
     assert!(packet.contains(&format!("{off} cancelled ")), "{packet}");
+    assert!(
+        packet.contains("or the history doesn't show it"),
+        "{packet}"
+    );
     assert!(packet.contains(&format!("{secret} done ")), "{packet}");
     assert!(!packet.contains("üzgündü"), "{packet}");
     let packet = wake("Mert");

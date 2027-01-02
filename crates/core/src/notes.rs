@@ -643,6 +643,42 @@ pub(crate) fn messages<'a>(
     Ok(found)
 }
 
+/// What an agent has written down for this person alone, from this step on, and when.
+pub(crate) fn written_for(db: &Connection, person: &str, first: u64) -> Result<Vec<(Ref, Note)>> {
+    let mut statement = db.prepare_cached(
+        "SELECT event, note FROM note WHERE state = 'active' AND person = ?1 AND event >= ?2 ORDER BY id",
+    )?;
+    let rows = statement.query_map(params![person, first], |row| {
+        Ok((row.get(0)?, row.get::<_, String>(1)?))
+    })?;
+    let mut found = Vec::new();
+    for row in rows {
+        let (event, note) = row?;
+        found.push((Ref::Event(event), read_note(&note)?));
+    }
+    found.retain(|(_, note)| note.by == Author::Agent && !note.outside);
+    Ok(found)
+}
+
+/// The notes for everybody that the memory agent took from these messages.
+pub(crate) fn shared_from(db: &Connection, messages: &[Ref]) -> Result<Vec<Ref>> {
+    let mut statement = db.prepare_cached(
+        "SELECT note FROM note WHERE state = 'active' AND person IS NULL AND id IN
+         (SELECT CAST(substr(origin, 3) AS INTEGER) FROM link WHERE target = ?1 AND origin LIKE 'n-%')",
+    )?;
+    let mut found = Vec::new();
+    for message in messages {
+        let rows = statement.query_map([message.to_string()], |row| row.get::<_, String>(0))?;
+        for row in rows {
+            let note = read_note(&row?)?;
+            if note.by == Author::Watcher && note.sources.contains(message) {
+                found.push(note.id);
+            }
+        }
+    }
+    Ok(found)
+}
+
 /// What this version of a note is from: a message that it names, or else the latest one before it in the same talk.
 fn message(db: &Connection, event: u64, note: &Note) -> Result<Option<u64>> {
     let context = db
