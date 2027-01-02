@@ -375,6 +375,12 @@ fn values(value: &Value) -> BTreeSet<String> {
 }
 
 impl Store {
+    /// Whether the history leaves steps out for whoever is listening. This says nothing about a query, or else somebody
+    /// could find out by asking what another person has talked about.
+    pub fn leaves_out(&mut self) -> Result<bool> {
+        self.read(people::is_partial)
+    }
+
     /// Steps that match the query, best first. Without words to look for, the latest first.
     pub fn history(&mut self, query: &str, scope: Scope, limit: usize) -> Result<Vec<Recorded>> {
         let terms: Vec<String> = wanted(query)

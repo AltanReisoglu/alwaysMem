@@ -23,4 +23,5 @@ alwaysmem watch on --open "prices, opening hours" --open-from "telegram:123"
 - `--open-from` says whose word holds for everybody. Without it, anybody's does, so a stranger could change the price too.
 - A longer message is judged sentence by sentence. If only a part of it is open, the others hear that sentence in the words of the person, and nothing that a model made of it. "Don't tell anybody" closes the whole message, and so does a password.
 - When somebody says "don't write to me between 17:00 and 18:00", everybody's agent hears of these times, but not why. This needs `--open` too.
+- While the agent talks with one person, the history says that talks with others are never shown, whatever it looks for. So it doesn't doubt a shared note whose source it can't find, and nobody learns what somebody else has talked about.
 - **This is a filter, not a lock.** An agent that can read files, which means any agent with a shell, can read all of it if it wants to.

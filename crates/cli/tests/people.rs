@@ -423,3 +423,34 @@ fn a_group_hears_only_what_was_said_in_it() {
     assert!(hears(&mut it, Some("veli"), "limanda"));
     assert!(!hears(&mut it, Some("can"), "limanda"));
 }
+
+/// A real agent looked for the message behind a true note, was told that there is none, and held a report back. What it
+/// hears now must not depend on what it looks for, or else Veli could find out what Ali has talked about.
+#[test]
+fn the_history_says_that_it_leaves_talks_out_but_not_which() {
+    let mut it = bot();
+    it.agent(Some("veli"), "message", json!({"text": "Selam."}));
+    let mut ask = |person: Option<&str>, query: &str| {
+        let found = it.done(person, "history", json!({"query": query}));
+        let steps = found["steps"].as_array().unwrap().len();
+        (steps, found["left_out"].as_str().map(str::to_owned))
+    };
+    let (found, hidden) = ask(Some("veli"), "zümrüt");
+    assert_eq!(found, 0);
+    assert!(hidden.as_deref().unwrap().contains("no reason to doubt it"));
+    assert_eq!(ask(Some("veli"), "hiç söylenmemiş"), (0, hidden.clone()));
+    assert_eq!(ask(Some("veli"), "selam"), (1, hidden.clone()));
+    assert_eq!(ask(None, "zümrüt"), (0, hidden));
+
+    // Nobody else was talked with, so there is nothing to say.
+    let mut alone = Bot {
+        data: tempdir().unwrap(),
+        project: tempdir().unwrap(),
+        now: 1_796_104_800_000,
+    };
+    for person in [Some("ali"), None] {
+        alone.agent(person, "message", json!({"text": "Selam."}));
+        let found = alone.done(Some("ali"), "history", json!({"query": "zümrüt"}));
+        assert_eq!(found["left_out"], Value::Null, "{found}");
+    }
+}
