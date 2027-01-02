@@ -91,6 +91,9 @@ pub struct NewNote {
     /// Only somebody else says so, such as a web page or a mail, and the user hasn't confirmed it. The code finds this out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
+    /// Everybody only hears a part of what its sources say. The code finds this out too.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub partly: bool,
     /// The last moment at which it holds, in milliseconds since 1970, if that is known.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub until: Option<u64>,
@@ -144,6 +147,9 @@ pub struct Note {
     /// Only somebody else says so, such as a web page or a mail, and the user hasn't confirmed it.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
+    /// Everybody only hears a part of what its sources say.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partly: bool,
     /// The only person who gets to hear it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub belongs_to: Option<String>,
@@ -170,8 +176,11 @@ impl NewNote {
         if self.tags.is_empty() {
             self.tags = before.tags;
         }
-        self.reason = self.reason.or(before.reason);
-        self.condition = self.condition.or(before.condition);
+        // What was added when only one person heard it isn't told to everybody along with the rest.
+        if !self.share || before.belongs_to.is_none() {
+            self.reason = self.reason.or(before.reason);
+            self.condition = self.condition.or(before.condition);
+        }
         self.when = self.when.or(before.when);
         self.private |= before.private;
         self.created_at = Some(before.created_at);
@@ -761,6 +770,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 elsewhere: false,
                 private: event.private,
                 outside: new.outside,
+                partly: new.partly,
                 belongs_to: body.context.person.clone().filter(|_| !new.share),
             };
             for each in &new.proposes {
