@@ -66,6 +66,13 @@ pub(crate) fn apply(db: &Connection, context: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Whether whoever is listening can't look everything up, since somebody else was talked with too.
+pub(crate) fn is_partial(db: &Connection) -> Result<bool> {
+    let sql = "SELECT EXISTS (SELECT 1 FROM main.event WHERE person IS NOT NULL
+               AND NOT EXISTS (SELECT 1 FROM temp.listener WHERE is_owner OR name = person))";
+    Ok(db.prepare_cached(sql)?.query_row([], |row| row.get(0))?)
+}
+
 /// Whether everybody may hear of this note, task or obligation.
 pub(crate) fn is_for_everybody(db: &Connection, what: Ref) -> Result<bool> {
     let (table, number) = match what {
