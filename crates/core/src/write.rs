@@ -3,7 +3,7 @@
 //! The model only proposes. The code checks every piece on its own, and leaves out what doesn't hold: a source that
 //! the model never saw, a number that no source says, a constraint that no user has set. It can only add.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, HashMap};
 use std::sync::LazyLock;
 
 use rusqlite::{OptionalExtension, params};
@@ -19,7 +19,7 @@ use crate::grounds::Grounds;
 use crate::life;
 use crate::notes::{self, Added, NewNote, Note, NoteKind, Over, Proposal, Scope};
 use crate::ontology::LinkKind;
-use crate::open::{self, Door, Open};
+use crate::open::{self, Door, Kept, Open, Part, Public, Quiet, Told};
 use crate::origin::{Origin, Voices};
 use crate::people;
 use crate::search::{one_line, wanted, words};
@@ -183,6 +183,7 @@ fn schema() -> Value {
 #[serde(default)]
 struct Answer {
     messages: Value,
+    quiet: Value,
     notes: Vec<Value>,
     task: Value,
     what_happened: Value,
@@ -369,8 +370,8 @@ pub(crate) fn new_steps(
 
 struct Reading {
     material: Material,
-    /// The new messages in it.
-    messages: Vec<Ref>,
+    /// The new messages in it, sentence by sentence.
+    parts: Vec<Part>,
     /// How far it goes.
     until: u64,
     /// Whether somebody talked with the agent.
@@ -451,10 +452,10 @@ fn material(writer: &Writer, context: &Context, after: u64, until: u64) -> Resul
     material.read.sort();
     material.read.dedup();
     let messages = steps.iter().filter(|step| step.kind == Kind::Message);
-    let messages = messages.map(|step| step.id).collect();
+    let parts = messages.flat_map(open::parts).collect();
     Ok(Some(Reading {
         material,
-        messages,
+        parts,
         until,
         is_talk: is_talk(writer, run, &steps)?,
     }))
@@ -473,8 +474,8 @@ pub(crate) fn question(
         return Ok(Asking::Nothing);
     };
     let Reading {
-        material,
-        messages,
+        mut material,
+        parts,
         until,
         is_talk,
     } = reading;
@@ -482,8 +483,11 @@ pub(crate) fn question(
     let mut data = json!({"read": material.read, "after": after, "talk": is_talk});
     let (mut system, mut schema) = (SYSTEM, schema());
     // With nobody in particular, everybody hears it anyway.
-    if let (Some(open), Some(_), [_, ..]) = (&plan.open, &context.person, &messages[..]) {
-        open.ask(&mut schema, &messages);
+    if let (Some(open), Some(_), [_, ..]) = (&plan.open, &context.person, &parts[..]) {
+        open.ask(&mut schema, &parts);
+        let lines = parts.iter().filter(|part| part.id != part.of.to_string());
+        let lines = lines.map(|part| (None, format!("[{}] {}", part.id, part.text)));
+        material.section("Sentences", lines.collect());
         system = &SYSTEM_OF_A_TALK;
         data["open"] = json!(open);
     }
@@ -511,8 +515,7 @@ struct Seen {
     /// Where the agent works. Files are often named without it.
     project: Option<String>,
     voices: Voices,
-    /// The notes that everybody hears, and the messages that this agent took them from, which were open then.
-    public: BTreeSet<Ref>,
+    public: Public,
 }
 
 impl Seen {
@@ -549,11 +552,19 @@ impl Seen {
                 notes.extend(notes::current(writer.db(), *what).ok());
             }
         }
-        let mut public = BTreeSet::new();
+        let mut public = Public::default();
+        for what in read.iter().filter(|what| !matches!(what, Ref::Event(_))) {
+            if people::is_for_everybody(writer.db(), *what)? {
+                public.whole.insert(*what);
+            }
+        }
+        // The messages that they were taken from were open then.
         for note in notes.iter().filter(|note| note.belongs_to.is_none()) {
-            public.insert(note.id);
             if note.by == Author::Watcher && !note.outside {
-                public.extend(&note.sources);
+                match note.partly {
+                    true => public.partly.extend(&note.sources),
+                    false => public.whole.extend(&note.sources),
+                }
             }
         }
         Ok(Seen {
@@ -580,6 +591,11 @@ impl Seen {
         grounds
     }
 
+    fn everything(&self) -> impl Iterator<Item = (&Ref, &str)> {
+        let texts = self.texts.iter();
+        texts.map(|(what, (text, _))| (what, text.as_str()))
+    }
+
     /// All of it together.
     fn grounds(&self) -> Grounds {
         self.say(self.texts.keys())
@@ -591,7 +607,9 @@ impl Seen {
     }
 
     fn step(&self, name: &str) -> Option<Ref> {
-        let what: Ref = name.trim_matches(['[', ']', ' ']).parse().ok()?;
+        // `k-12.3` is a sentence of k-12.
+        let name = open::bare(name);
+        let what: Ref = name.split('.').next()?.parse().ok()?;
         self.steps.contains_key(&what).then_some(what)
     }
 
@@ -603,19 +621,6 @@ impl Seen {
     fn new_step(&self, name: &str) -> Option<Ref> {
         self.step(name)
             .filter(|step| self.first.is_some_and(|first| *step >= first))
-    }
-
-    /// The last moment of a note, if its sources name that day or the next one, as in "not before Monday". Without it
-    /// the note is told for too long, and that does less harm than an end that nobody meant.
-    fn end(&self, text: &str, sources: &[Ref]) -> Option<u64> {
-        let text = text.trim();
-        let (day, time) = text.split_at_checked("2026-12-31".len())?;
-        let day = day.parse::<Date>().ok()?;
-        let grounds = self.say(sources);
-        let is_named = |day: Date| grounds.missing(&day.to_string()).is_none();
-        let holds = is_named(day) || time.is_empty() && day.tomorrow().is_ok_and(is_named);
-        let has_time = grounds.missing(time.trim_start_matches('T')).is_none();
-        (holds && has_time).then(|| clock::end(text).ok()).flatten()
     }
 
     /// The steps that a text rests on. If they don't say all that is exact in it, those that do are added.
@@ -665,40 +670,69 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
     let mut dropped: Vec<Value> = Vec::new();
     let mut kept: Vec<Value> = Vec::new();
     let open = serde_json::from_value::<Open>(asked.data["open"].clone()).ok();
-    // One private thing keeps the whole message private, and also a note counts for that which doesn't hold.
+    // What a private note says stays private, and for that also one counts that doesn't hold.
     let private = answer
         .notes
         .iter()
         .filter(|note| note["is_private"] != false);
-    let private = private.flat_map(|note| note["sources"].as_array().into_iter().flatten());
-    let private = private
-        .filter_map(|name| seen.step(name.as_str()?))
-        .collect();
+    let private = private.map(|note| {
+        let sources = note["sources"].as_array().into_iter().flatten();
+        let sources: Vec<&str> = sources.filter_map(Value::as_str).collect();
+        Kept {
+            text: note["text"].as_str().unwrap_or_default().to_owned(),
+            steps: sources.iter().filter_map(|name| seen.step(name)).collect(),
+            parts: sources
+                .iter()
+                .map(|name| open::bare(name).to_owned())
+                .collect(),
+        }
+    });
+    let private: Vec<Kept> = private.collect();
     let door = Door::new(open.as_ref(), &answer.messages, seen.new_steps(), &private);
     for note in answer.notes.into_iter().take(MOST_NEW) {
         let text = one_line(note["text"].as_str().unwrap_or_default());
         let is_for_everybody = open.is_some() && note["is_private"] == false;
         let checked = match serde_json::from_value::<Written>(note) {
             Ok(note) => check_note(&store.write()?, context, note, &seen, &door)?,
-            Err(_) => Err("it isn't what was asked for".to_owned()),
+            Err(_) => Checked::refused("it isn't what was asked for"),
         };
-        if let (true, Ok((_, _, Some(why)))) = (is_for_everybody, &checked) {
+        if let (true, Some(why)) = (is_for_everybody, &checked.is_kept) {
             kept.push(json!({"text": text, "why": why}));
         }
-        match checked {
-            Ok((note, origin, _)) => match store.add_from(context, Author::Watcher, note, origin) {
+        for note in checked.notes {
+            let note = match note {
+                Ok(note) => note,
+                Err(why) => {
+                    dropped.push(json!({"text": text, "why": why}));
+                    continue;
+                }
+            };
+            match store.add_from(context, Author::Watcher, note, checked.origin) {
                 Ok(Added::New { id, .. }) => wrote.push(id),
                 Ok(Added::Existing(_)) => {}
                 Err(error) if error.is_refusal() => {
                     dropped.push(json!({"text": text, "why": error.to_string()}));
                 }
                 Err(error) => return Err(error),
-            },
-            Err(why) => dropped.push(json!({"text": text, "why": why})),
+            }
+        }
+    }
+    if open.is_some() {
+        let quiet = serde_json::from_value::<Vec<Quiet>>(answer.quiet).unwrap_or_default();
+        for quiet in quiet.iter().take(MOST_NEW) {
+            let Some(note) = quiet_time(quiet, &seen) else {
+                continue;
+            };
+            match store.add_from(context, Author::Watcher, note, Origin::User) {
+                Ok(Added::New { id, .. }) => wrote.push(id),
+                Ok(Added::Existing(_)) => {}
+                Err(error) if error.is_refusal() => {}
+                Err(error) => return Err(error),
+            }
         }
     }
     let change = serde_json::from_value::<Change>(answer.task).unwrap_or_default();
-    let checked = check_task(&store.write()?, context, change, &seen, &mut dropped)?;
+    let checked = check_task(&store.write()?, context, change, &seen, &door, &mut dropped)?;
     if let Some((id, change)) = checked {
         match store.change_task_by(Author::Watcher, context, id, change) {
             Ok(task) => wrote.push(task.id),
@@ -725,8 +759,66 @@ pub(crate) fn take_in(store: &mut Store, asked: &Body, look: Ref, answer: &Value
     Ok(data)
 }
 
-/// The note as it can be saved, whose word it is, and why it isn't for everybody.
-type Checked = (NewNote, Origin, Option<String>);
+/// That a person doesn't want to be written to, for everybody who could do it.
+fn quiet_time(quiet: &Quiet, seen: &Seen) -> Option<NewNote> {
+    let message = seen.new_step(&quiet.id)?;
+    let grounds = seen.say([&message]);
+    let is_named = |time: &str| grounds.missing(time).is_none();
+    let (text, until) = quiet.rule(&seen.steps[&message], is_named)?;
+    Some(NewNote {
+        text,
+        until,
+        kind: NoteKind::Constraint,
+        sources: vec![message],
+        share: true,
+        partly: true,
+        ..NewNote::default()
+    })
+}
+
+/// The last moment of a note, if its sources name that day or the next one, as in "not before Monday". Without it the
+/// note is told for too long, and that does less harm than an end that nobody meant.
+fn end(text: &str, grounds: &Grounds) -> Option<u64> {
+    let text = text.trim();
+    let (day, time) = text.split_at_checked("2026-12-31".len())?;
+    let day = day.parse::<Date>().ok()?;
+    let is_named = |day: Date| grounds.missing(&day.to_string()).is_none();
+    let holds = is_named(day) || time.is_empty() && day.tomorrow().is_ok_and(is_named);
+    let has_time = grounds.missing(time.trim_start_matches('T')).is_none();
+    (holds && has_time).then(|| clock::end(text).ok()).flatten()
+}
+
+/// Whether a text has the number of this day in it. What lies near is no reason here, as it could be a private date.
+fn names_the_day(text: &str, end: u64) -> bool {
+    let day = clock::day(end);
+    let number = day
+        .rsplit('-')
+        .next()
+        .map(|day| day.trim_start_matches('0'));
+    words(text)
+        .iter()
+        .any(|word| Some(word.trim_start_matches('0')) == number)
+}
+
+/// What can be saved of a note.
+struct Checked {
+    /// It itself, or the words of the person for everybody, or both. Otherwise what is wrong with it.
+    notes: Vec<std::result::Result<NewNote, String>>,
+    /// Whose word it is.
+    origin: Origin,
+    /// Why it isn't for everybody.
+    is_kept: Option<String>,
+}
+
+impl Checked {
+    fn refused(why: impl Into<String>) -> Checked {
+        Checked {
+            notes: vec![Err(why.into())],
+            origin: Origin::User,
+            is_kept: None,
+        }
+    }
+}
 
 fn check_note(
     writer: &Writer,
@@ -734,13 +826,13 @@ fn check_note(
     note: Written,
     seen: &Seen,
     door: &Door,
-) -> Result<std::result::Result<Checked, String>> {
+) -> Result<Checked> {
     let text = one_line(&note.text);
     if text.is_empty() {
-        return Ok(Err("it is empty".to_owned()));
+        return Ok(Checked::refused("it is empty"));
     }
     if text.chars().count() > MOST_CHARACTERS {
-        return Ok(Err("it is too long".to_owned()));
+        return Ok(Checked::refused("it is too long"));
     }
     let named: Vec<Ref> = note
         .sources
@@ -748,13 +840,13 @@ fn check_note(
         .filter_map(|name| seen.step(name))
         .collect();
     if named.is_empty() {
-        return Ok(Err("it names no step that it has read".to_owned()));
+        return Ok(Checked::refused("it names no step that it has read"));
     }
     let some = |text: &str| Some(one_line(text)).filter(|text| !text.is_empty());
     let (mut reason, mut condition) = (some(&note.reason), some(&note.condition));
     let sources = match seen.sources(&text, named) {
         Ok(sources) => sources,
-        Err(missing) => return Ok(Err(format!("no step says {missing:?}"))),
+        Err(missing) => return Ok(Checked::refused(format!("no step says {missing:?}"))),
     };
     // Without them the note still holds.
     for part in [&mut reason, &mut condition] {
@@ -777,13 +869,13 @@ fn check_note(
     };
     // Only the user says how long a rule of theirs holds.
     let until = match kind {
-        NoteKind::Constraint => seen.end(&note.until, &from_user),
-        _ => seen.end(&note.until, &sources),
+        NoteKind::Constraint => end(&note.until, &seen.say(&from_user)),
+        _ => end(&note.until, &seen.say(&sources)),
     };
     let until = until.filter(|end| *end >= writer.now());
     let hidden = notes::hidden_texts(writer.db())?;
     if repeats(&json!([text, reason, condition]), &hidden) {
-        return Ok(Err("it repeats what was forgotten".to_owned()));
+        return Ok(Checked::refused("it repeats what was forgotten"));
     }
     let everything: Vec<&str> = [Some(&text), reason.as_ref(), condition.as_ref()]
         .into_iter()
@@ -792,38 +884,117 @@ fn check_note(
         .collect();
     let everything = everything.join(". ");
     let origin = seen.voices.origin(&everything, &sources);
-    let is_kept = match note.is_private {
-        None | Some(true) => Some("it is private".to_owned()),
-        Some(false) if origin == Origin::Outside => Some("it is from outside".to_owned()),
+    let told = match note.is_private {
+        None | Some(true) => Err("it is private".to_owned()),
+        Some(false) if origin == Origin::Outside => Err("it is from outside".to_owned()),
+        Some(false) if let Some(part) = door.closed(&note.sources) => {
+            Err(format!("{part} isn't for everybody"))
+        }
         Some(false) => {
-            let texts = seen
-                .texts
-                .iter()
-                .map(|(what, (text, _))| (what, text.as_str()));
             let end = until.map(clock::until);
             let said = [Some(&text), condition.as_ref(), end.as_ref()];
             let said = said.into_iter().flatten();
             let said: Vec<&str> = said.map(String::as_str).collect();
-            door.check(&said.join(". "), &sources, texts, &seen.public)
+            door.check(&said.join(". "), &sources, seen.everything(), &seen.public)
         }
     };
-    if is_kept.is_none() {
-        reason = None; // Why somebody wants something is theirs.
-    }
-    let mut proposes = Vec::new();
-    if let Some(same) = same_note(writer, context, &text, &everything)? {
-        let is_opened = is_kept.is_none() && same.belongs_to.is_some();
-        let is_moved = until.is_some() && until != same.until;
-        if !is_opened && !is_moved && (!same.outside || origin != Origin::User) {
-            return Ok(Err(format!("{} says the same", same.id)));
+    let told = match told {
+        Ok(Told::InTheirWords(words, _)) if words.chars().count() > MOST_CHARACTERS => {
+            Err("what is for everybody is too long".to_owned())
         }
-        // Now it is the word of the user, for everybody, or holds for another time.
-        proposes.push(Proposal {
-            link: LinkKind::Supersedes,
-            to: same.id.to_string(),
+        told => told,
+    };
+    let links = links(writer, context, note.links, seen)?;
+    let mut new = NewNote {
+        text,
+        kind,
+        reason,
+        condition,
+        until,
+        sources,
+        proposes: links,
+        ..NewNote::default()
+    };
+    let (mut notes, mut is_kept) = (Vec::new(), None);
+    if let Ok(Told::InTheirWords(words, _)) = &told {
+        // Nothing else of the note, as it could be from the private part. Files have names that say something too.
+        let is_note = |each: &&Proposal| matches!(each.to.parse(), Ok(Ref::Note(_)));
+        notes.push(NewNote {
+            text: words.clone(),
+            kind,
+            until: until.filter(|end| names_the_day(words, *end)),
+            sources: new.sources.clone(),
+            proposes: new.proposes.iter().filter(is_note).cloned().collect(),
+            share: true,
+            partly: true,
+            ..NewNote::default()
         });
     }
-    for each in note.links {
+    match told {
+        Ok(Told::InTheirWords(_, None)) => {}
+        Ok(Told::AsItIs) => {
+            new.reason = None; // Why somebody wants something is theirs.
+            new.share = true;
+            notes.push(new);
+        }
+        Ok(Told::InTheirWords(_, Some(why))) | Err(why) => {
+            is_kept = Some(why);
+            notes.push(new);
+        }
+    }
+    let notes = notes.into_iter();
+    let notes = notes.map(|note| check_same(writer, context, note, origin));
+    Ok(Checked {
+        notes: notes.collect::<Result<_>>()?,
+        origin,
+        is_kept,
+    })
+}
+
+/// Fails if it is known already.
+fn check_same(
+    writer: &Writer,
+    context: &Context,
+    mut note: NewNote,
+    origin: Origin,
+) -> Result<std::result::Result<NewNote, String>> {
+    let everything = [
+        Some(&note.text),
+        note.reason.as_ref(),
+        note.condition.as_ref(),
+    ];
+    let everything: Vec<&str> = everything
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .collect();
+    let Some(same) = same_note(writer, context, &note.text, &everything.join(". "))? else {
+        return Ok(Ok(note));
+    };
+    let is_opened = note.share && same.belongs_to.is_some();
+    let is_moved = note.until.is_some() && note.until != same.until;
+    if !is_opened && !is_moved && (!same.outside || origin != Origin::User) {
+        return Ok(Err(format!("{} says the same", same.id)));
+    }
+    // Now it is the word of the user, for everybody, or holds for another time.
+    let first = Proposal {
+        link: LinkKind::Supersedes,
+        to: same.id.to_string(),
+    };
+    note.proposes.retain(|each| *each != first);
+    note.proposes.insert(0, first);
+    Ok(Ok(note))
+}
+
+/// Those that lead to a note or a file that is there.
+fn links(
+    writer: &Writer,
+    context: &Context,
+    named: Vec<Proposed>,
+    seen: &Seen,
+) -> Result<Vec<Proposal>> {
+    let mut links = Vec::new();
+    for each in named {
         let to = each.to.trim_matches(['[', ']', '`', ' ']).to_owned();
         let holds = match (each.link, to.parse::<Ref>()) {
             (
@@ -851,23 +1022,12 @@ fn check_note(
                 link: each.link,
                 to,
             };
-            if !proposes.contains(&new) {
-                proposes.push(new);
+            if !links.contains(&new) {
+                links.push(new);
             }
         }
     }
-    let note = NewNote {
-        share: is_kept.is_none(),
-        text,
-        kind,
-        reason,
-        condition,
-        until,
-        sources,
-        proposes,
-        ..NewNote::default()
-    };
-    Ok(Ok((note, origin, is_kept)))
+    Ok(links)
 }
 
 /// Whether a step has read or written it.
@@ -961,6 +1121,7 @@ fn check_task(
     context: &Context,
     change: Change,
     seen: &Seen,
+    door: &Door,
     dropped: &mut Vec<Value>,
 ) -> Result<Option<(Option<Ref>, TaskChange)>> {
     let name = change.id.trim_matches(['[', ']', ' ']);
@@ -986,6 +1147,9 @@ fn check_task(
     // The whole of what it has read counts here.
     let grounds = seen.grounds();
     let hidden = notes::hidden_texts(writer.db())?;
+    // Everybody reads what is written into such a task, and this was a talk with one person.
+    let is_told =
+        context.person.is_some() && old.as_ref().is_some_and(|old| old.belongs_to.is_none());
     let mut holds = |text: &str| -> Option<String> {
         let text = one_line(text);
         if text.is_empty() {
@@ -995,7 +1159,16 @@ fn check_task(
             Some(missing) => format!("no step says {missing:?}"),
             None if text.chars().count() > MOST_CHARACTERS => "it is too long".to_owned(),
             None if repeats(&json!(text), &hidden) => "it repeats what was forgotten".to_owned(),
-            None => return Some(text),
+            None => {
+                let private = is_told
+                    .then(|| door.private_word_anywhere(&text, seen.everything(), &seen.public));
+                match private.flatten() {
+                    Some(word) => format!(
+                        "everybody hears of this task, and {word:?} was only said in private"
+                    ),
+                    None => return Some(text),
+                }
+            }
         };
         dropped.push(json!({"text": text, "why": why}));
         None

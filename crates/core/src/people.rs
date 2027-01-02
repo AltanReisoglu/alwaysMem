@@ -66,6 +66,21 @@ pub(crate) fn apply(db: &Connection, context: &Context) -> Result<()> {
     Ok(())
 }
 
+/// Whether everybody may hear of this note, task or obligation.
+pub(crate) fn is_for_everybody(db: &Connection, what: Ref) -> Result<bool> {
+    let (table, number) = match what {
+        Ref::Note(number) => ("note", number),
+        Ref::Task(number) => ("task", number),
+        Ref::Obligation(number) => ("obligation", number),
+        _ => return Ok(false),
+    };
+    let sql =
+        format!("SELECT EXISTS (SELECT 1 FROM main.{table} WHERE id = ?1 AND person IS NULL)");
+    Ok(db
+        .prepare_cached(&sql)?
+        .query_row([number], |row| row.get(0))?)
+}
+
 /// Whether this is there, but not for whoever is listening.
 pub(crate) fn is_kept(db: &Connection, what: Ref) -> Result<bool> {
     let (table, id) = match what {
