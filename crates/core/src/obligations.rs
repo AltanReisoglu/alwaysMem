@@ -3,15 +3,15 @@
 //! A job has a key, and a key is good for one time. It is taken before the job starts, so after a crash
 //! nobody has to guess: the job is done, or it hasn't begun, or somebody has to go and look.
 
-use jiff::civil::{DateTime, Time, Weekday};
+use jiff::ToSpan;
+use jiff::civil::{Time, Weekday};
 use jiff::tz::TimeZone;
-use jiff::{Timestamp, ToSpan};
 use rusqlite::{Connection, OptionalExtension, params};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use crate::clock::{local, timestamp};
+use crate::clock::{local, read_time, timestamp};
 use crate::error::{Error, Result};
 use crate::event::{Author, Body, Context, Draft, Envelope, Kind, Ref};
 use crate::notes::Scope;
@@ -403,21 +403,6 @@ fn check_key(key: &str) -> Result<()> {
         return Error::invalid("a key can't hold a password or a token. Give it a name instead");
     }
     Ok(())
-}
-
-fn read_time(text: &str) -> Result<Timestamp> {
-    let text = text.trim();
-    if let Ok(time) = text.parse::<Timestamp>() {
-        return Ok(time);
-    }
-    text.parse::<DateTime>()
-        .and_then(|time| time.to_zoned_datetime(TimeZone::system()))
-        .map(|time| time.timestamp())
-        .map_err(|_| {
-            Error::Invalid(format!(
-                "{text:?} is no time. Write it like 2026-12-28 09:00 or 2026-12-28T06:00:00Z"
-            ))
-        })
 }
 
 fn read_clock(text: &str) -> Result<Time> {
@@ -1156,6 +1141,8 @@ pub(crate) fn settle(
 
 #[cfg(test)]
 mod tests {
+    use jiff::Timestamp;
+
     use super::*;
 
     fn at(text: &str) -> u64 {

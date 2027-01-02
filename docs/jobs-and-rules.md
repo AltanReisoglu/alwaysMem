@@ -55,6 +55,7 @@ alwaysmem add "Run the tests first" --kind constraint --when "git push"
 - When the agent goes for `git push`, the step is **stopped once** and the rule is told. If the agent tries again, it goes through. This is no ban. The reason for stopping is that Claude Code shows the model what a hook adds only after the command has run.
 - `[when: git push]` at the end of a line in `preferences.md` does the same.
 - `--when` can be a piece of a command, the name of a tool, or a piece of a path. It has at least 5 characters.
+- `--until 2027-01-10` is the last day of a rule such as "nothing goes live this week". After it the rule stops no step, and for three days the agent is told that it is over. This works for every [note](notes.md#what-only-holds-for-a-while).
 - The rule is told again after the agent wakes up, or after 30 steps. If it was in the text that the agent got on waking, no step is stopped for the next 10 steps.
 - Steps like it that begin within the same second are stopped too, because the agent hasn't read the reason yet.
 

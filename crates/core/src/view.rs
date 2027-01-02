@@ -15,7 +15,7 @@ use crate::log::Position;
 use crate::{life, notes, obligations, people, tasks, trace, watch};
 
 /// Raise it with every change to the tables or to what goes into them.
-const SCHEMA_VERSION: i64 = 13;
+const SCHEMA_VERSION: i64 = 14;
 
 /// Every process reads this much before anything else, so it is a trade between that and tidying up often.
 const MOST_BYTES_OF_WAL: u64 = 2 * 1024 * 1024;
@@ -60,10 +60,12 @@ CREATE TABLE hint (
 CREATE TABLE note (
     id INTEGER PRIMARY KEY, event INTEGER NOT NULL, state TEXT NOT NULL, project TEXT, private INTEGER NOT NULL,
     text TEXT NOT NULL, length INTEGER NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
-    replaced_by INTEGER, note TEXT NOT NULL, goes_with TEXT, person TEXT
+    replaced_by INTEGER, note TEXT NOT NULL, goes_with TEXT, person TEXT,
+    until INTEGER
 );
 CREATE INDEX note_goes_with ON note (id) WHERE goes_with IS NOT NULL;
 CREATE INDEX note_state ON note (state, updated_at);
+CREATE INDEX note_until ON note (until) WHERE until IS NOT NULL;
 CREATE TABLE posting (word TEXT, note INTEGER, times INTEGER, PRIMARY KEY (word, note)) WITHOUT ROWID;
 CREATE INDEX posting_note ON posting (note);
 CREATE TABLE task (

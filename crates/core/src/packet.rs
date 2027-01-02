@@ -122,8 +122,10 @@ impl Store {
             let steps: Vec<u64> = statement
                 .query_map(rusqlite::params![project, after, MOST_STEPS], |row| row.get(0))?
                 .collect::<rusqlite::Result<_>>()?;
-            let mut notes = notes::latest(db, scope, MOST_NOTES)?;
-            mark(db, &mut notes)?;
+            let mut notes = notes::latest(db, scope, now, MOST_NOTES)?;
+            let since = now.saturating_sub(SETTLED_LATELY);
+            notes.extend(notes::ended_since(db, scope, since, now, MOST_SETTLED)?);
+            mark(db, now, &mut notes)?;
             let open = obligations::all(db, scope, true)?;
             let asked = obligations::messages(db, &open)?;
             Ok((

@@ -559,6 +559,9 @@ fn line(note: &Note) -> String {
             line.push_str(&format!(" ({name}: {value})"));
         }
     }
+    if let Some(end) = note.until {
+        line.push_str(&format!(" (until: {})", clock::until(end)));
+    }
     line
 }
 

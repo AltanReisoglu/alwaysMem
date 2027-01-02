@@ -14,7 +14,7 @@ use crate::origin::{self, Origin};
 use crate::people::Listener;
 use crate::search::{self, Posting, Postings, fold, words};
 use crate::store::{Store, Writer};
-use crate::{doubts, rules, view};
+use crate::{clock, doubts, rules, view};
 
 /// A note is a fact or a decision, and not a document.
 pub const MAX_TEXT_BYTES: usize = 16 * 1024;
@@ -88,6 +88,9 @@ pub struct NewNote {
     /// Only somebody else says so, such as a web page or a mail, and the user hasn't confirmed it. The code finds this out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub outside: bool,
+    /// The last moment at which it holds, in milliseconds since 1970, if that is known.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
     /// For a note that is older than its place here. By default both are now.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub created_at: Option<u64>,
@@ -110,6 +113,12 @@ pub struct Note {
     pub condition: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when: Option<String>,
+    /// The last moment at which it holds. From then on it is only found by a search.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub until: Option<u64>,
+    /// Whether that has passed. This is found out each time that the note is told.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub is_over: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub sources: Vec<Ref>,
     pub by: Author,
@@ -146,8 +155,12 @@ impl NewNote {
         all.join(". ")
     }
 
-    /// What it leaves empty stays as it was.
-    fn or(mut self, before: Note) -> NewNote {
+    /// What it leaves empty stays as it was. The end only does if the text is the same and it hasn't passed: a note
+    /// that is told for too long does less harm than one that is gone too early.
+    fn or(mut self, before: Note, now: u64) -> NewNote {
+        if self.text.trim() == before.text && !before.ended(now) {
+            self.until = self.until.or(before.until);
+        }
         if self.kind == NoteKind::Fact {
             self.kind = before.kind;
         }
@@ -164,6 +177,10 @@ impl NewNote {
 }
 
 impl Note {
+    pub(crate) fn ended(&self, now: u64) -> bool {
+        self.until.is_some_and(|until| until < now)
+    }
+
     /// All that it says.
     pub(crate) fn everything(&self) -> String {
         let more = [&self.reason, &self.condition, &self.when];
@@ -255,6 +272,8 @@ impl Store {
         }
         let note = checked(note)?;
         let mut writer = self.write()?;
+        let now = writer.now();
+        check_end(&note, now)?;
         let same: Option<u64> = writer
             .db()
             .query_row(
@@ -271,11 +290,14 @@ impl Store {
                 let is_tied = note.when.is_some() && note.when != before.when;
                 let is_shared = note.share && before.belongs_to.is_some();
                 let is_confirmed = before.outside && origin == Origin::User;
-                if !is_tied && !is_shared && !is_confirmed {
+                let is_moved = note.until.is_some() && note.until != before.until;
+                let is_back = before.ended(now);
+                if !is_tied && !is_shared && !is_confirmed && !is_moved && !is_back {
                     return Ok(Added::Existing(old));
                 }
-                // The same text, but now it goes with a step, is for everybody, or is the word of the user.
-                (note.or(before), Some(old))
+                // The same text, but now it goes with a step, is for everybody, is the word of the user, or holds for
+                // longer.
+                (note.or(before, now), Some(old))
             }
         };
         let id = Ref::Note(view::next_number(writer.db(), "last_n")?);
@@ -291,8 +313,15 @@ impl Store {
         if note.text.trim().is_empty() {
             return Err(Error::Empty);
         }
+        let now = writer.now();
+        check_end(&note, now)?;
         let is_known = |source| before.sources.contains(source);
-        if note.text.trim() == before.text && note.sources.iter().all(is_known) {
+        let is_same_end = note.until.is_none_or(|until| before.until == Some(until));
+        if note.text.trim() == before.text
+            && note.sources.iter().all(is_known)
+            && is_same_end
+            && !before.ended(now)
+        {
             return Ok(Added::Existing(old));
         }
         let context = Context {
@@ -315,7 +344,7 @@ impl Store {
             ));
         }
         let was_outside = before.outside;
-        let mut note = note.or(before);
+        let mut note = note.or(before, now);
         note.outside = match origin {
             Origin::User => false,
             Origin::Outside => true,
@@ -348,7 +377,8 @@ impl Store {
             ..NewNote::default()
         };
         let id = Ref::Note(view::next_number(writer.db(), "last_n")?);
-        let note = note.or(before);
+        let now = writer.now();
+        let note = note.or(before, now);
         save(&mut writer, &context, Author::User, id, note, Some(what))?;
         Ok(id)
     }
@@ -393,18 +423,24 @@ impl Store {
         Ok(Ref::Event(writer.append(draft)?.id))
     }
 
-    /// The best matches first, and the newer one first if two match as well.
+    /// The best matches first, and the newer one first if two match as well. What is over has to match better.
     pub fn search(&mut self, query: &str, scope: Scope, limit: usize) -> Result<Vec<Note>> {
-        self.read(|db| marked(db, search_notes(db, query, scope, limit)?))
+        let now = self.now();
+        self.read(|db| {
+            let found = search_notes(db, query, scope, now, Over::CountsHalf, limit)?;
+            marked(db, now, found)
+        })
     }
 
-    /// The latest changes first.
+    /// The latest changes first, without those that are over.
     pub fn recent(&mut self, scope: Scope, limit: usize) -> Result<Vec<Note>> {
-        self.read(|db| marked(db, latest(db, scope, limit)?))
+        let now = self.now();
+        self.read(|db| marked(db, now, latest(db, scope, now, limit)?))
     }
 
     pub fn note(&mut self, what: Ref) -> Result<Note> {
-        self.read(|db| Ok(marked(db, vec![current(db, what)?])?.remove(0)))
+        let now = self.now();
+        self.read(|db| Ok(marked(db, now, vec![current(db, what)?])?.remove(0)))
     }
 
     /// Notes whose sources were all erased. The agent no longer gets them.
@@ -418,8 +454,8 @@ impl Store {
     }
 }
 
-fn marked(db: &Connection, mut notes: Vec<Note>) -> Result<Vec<Note>> {
-    doubts::mark(db, &mut notes)?;
+fn marked(db: &Connection, now: u64, mut notes: Vec<Note>) -> Result<Vec<Note>> {
+    doubts::mark(db, now, &mut notes)?;
     Ok(notes)
 }
 
@@ -443,14 +479,33 @@ pub(crate) fn save(
     Ok(writer.append(draft)?.redacted)
 }
 
+/// What a search does with the notes that are over.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Over {
+    LeftOut,
+    CountsHalf,
+}
+
 pub(crate) fn search_notes(
     db: &Connection,
     query: &str,
     scope: Scope,
+    now: u64,
+    over: Over,
     limit: usize,
 ) -> Result<Vec<Note>> {
     let scores = search::search(&NotePostings(db), query)?;
     let mut scores: Vec<(u64, f64)> = scores.into_iter().collect();
+    let mut statement = db.prepare_cached("SELECT id FROM note WHERE until < ?1")?;
+    let ended = statement.query_map([now], |row| row.get(0))?;
+    let ended: HashSet<u64> = ended.collect::<rusqlite::Result<_>>()?;
+    match over {
+        Over::LeftOut => scores.retain(|(id, _)| !ended.contains(id)),
+        Over::CountsHalf => {
+            let over = scores.iter_mut().filter(|(id, _)| ended.contains(id));
+            over.for_each(|(_, score)| *score /= 2.0);
+        }
+    }
     scores.sort_by(|(x, a), (y, b)| b.total_cmp(a).then(y.cmp(x)));
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
@@ -472,43 +527,68 @@ pub(crate) fn search_notes(
     Ok(found)
 }
 
-pub(crate) fn latest(db: &Connection, scope: Scope, limit: usize) -> Result<Vec<Note>> {
+/// The latest notes that hold now.
+pub(crate) fn latest(db: &Connection, scope: Scope, now: u64, limit: usize) -> Result<Vec<Note>> {
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
         "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
-         ORDER BY updated_at DESC, id DESC LIMIT ?3",
+         AND (until IS NULL OR until >= ?3) ORDER BY updated_at DESC, id DESC LIMIT ?4",
     )?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = statement.query_map(params![all, project, limit], |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map(params![all, project, now, limit], |row| {
+        row.get::<_, String>(0)
+    })?;
     rows.map(|row| read_note(&row?)).collect()
 }
 
-/// The latest notes of one kind.
+/// The latest notes of one kind that hold now.
 pub(crate) fn of_kind(
     db: &Connection,
     scope: Scope,
     kind: NoteKind,
+    now: u64,
     limit: usize,
 ) -> Result<Vec<Note>> {
     let (all, project) = scope.parts();
     let mut statement = db.prepare_cached(
         "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
-         AND json_extract(note, '$.kind') = ?3 ORDER BY updated_at DESC, id DESC LIMIT ?4",
+         AND json_extract(note, '$.kind') = ?3 AND (until IS NULL OR until >= ?4)
+         ORDER BY updated_at DESC, id DESC LIMIT ?5",
     )?;
     let limit = i64::try_from(limit).unwrap_or(i64::MAX);
-    let rows = statement.query_map(params![all, project, kind.name(), limit], |row| {
+    let rows = statement.query_map(params![all, project, kind.name(), now, limit], |row| {
+        row.get::<_, String>(0)
+    })?;
+    rows.map(|row| read_note(&row?)).collect()
+}
+
+/// The constraints that ended a short while ago. Whoever waited for that has to hear it, and a wrong end comes to light.
+pub(crate) fn ended_since(
+    db: &Connection,
+    scope: Scope,
+    since: u64,
+    now: u64,
+    limit: usize,
+) -> Result<Vec<Note>> {
+    let (all, project) = scope.parts();
+    let mut statement = db.prepare_cached(
+        "SELECT note FROM heard_note WHERE state = 'active' AND (?1 OR project IS NULL OR project IS ?2)
+         AND json_extract(note, '$.kind') = 'constraint' AND until >= ?3 AND until < ?4
+         ORDER BY until DESC, id DESC LIMIT ?5",
+    )?;
+    let rows = statement.query_map(params![all, project, since, now, limit], |row| {
         row.get::<_, String>(0)
     })?;
     rows.map(|row| read_note(&row?)).collect()
 }
 
 /// The notes that are told again before a step.
-pub(crate) fn with_steps(db: &Connection, project: Option<&str>) -> Result<Vec<Note>> {
+pub(crate) fn with_steps(db: &Connection, project: Option<&str>, now: u64) -> Result<Vec<Note>> {
     let mut statement = db.prepare_cached(
         "SELECT note FROM heard_note WHERE goes_with IS NOT NULL AND state = 'active'
-         AND (project IS NULL OR project IS ?1) ORDER BY id",
+         AND (project IS NULL OR project IS ?1) AND (until IS NULL OR until >= ?2) ORDER BY id",
     )?;
-    let rows = statement.query_map([project], |row| row.get::<_, String>(0))?;
+    let rows = statement.query_map(params![project, now], |row| row.get::<_, String>(0))?;
     rows.map(|row| read_note(&row?)).collect()
 }
 
@@ -544,6 +624,17 @@ pub(crate) fn current(db: &Connection, what: Ref) -> Result<Note> {
 
 fn read_note(json: &str) -> Result<Note> {
     serde_json::from_str(json).map_err(|error| Error::Io(error.into()))
+}
+
+/// Nobody would ever be told it.
+fn check_end(note: &NewNote, now: u64) -> Result<()> {
+    match note.until {
+        Some(until) if until < now => Error::invalid(format!(
+            "`until` is the last day on which it holds, and {} is over already",
+            clock::until(until)
+        )),
+        _ => Ok(()),
+    }
 }
 
 fn checked(mut note: NewNote) -> Result<NewNote> {
@@ -598,6 +689,8 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
                 reason: new.reason,
                 condition: new.condition,
                 when: new.when,
+                until: new.until,
+                is_over: false,
                 sources: new.sources,
                 by: event.by,
                 created_at: new.created_at.unwrap_or(event.at),
@@ -661,7 +754,7 @@ pub(crate) fn apply(db: &Connection, event: &Envelope, body: &Body) -> Result<()
 fn insert(db: &Connection, id: u64, event: u64, note: &Note, withdrawn: bool) -> Result<()> {
     let words = words(&note.searchable());
     db.prepare_cached(
-        "INSERT OR REPLACE INTO note VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12)",
+        "INSERT OR REPLACE INTO note VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, ?11, ?12, ?13)",
     )?
     .execute(params![
         id,
@@ -676,6 +769,7 @@ fn insert(db: &Connection, id: u64, event: u64, note: &Note, withdrawn: bool) ->
         to_json(note),
         note.when,
         note.belongs_to,
+        note.until,
     ])?;
     if withdrawn {
         return Ok(());
